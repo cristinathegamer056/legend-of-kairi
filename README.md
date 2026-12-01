@@ -183,6 +183,11 @@ game too, even far away), loot and drops, map items a friend took, crates and ob
 too), friends' horses, weapons, arrows, bombs, runes, fire, skateboards, ragdolls, the time of day, and duels. Menus do
 not pause the game in a room. **Not shared:** chests, shrines, Koroks and other world progress.
 
+**Duels:** walk up to a friend and press the **Duel** prompt; when they accept, a 3-minute fight starts, and the hits
+only count inside the duel.
+
+<img src="docs/sora_duel.gif" width="100%" alt="A co-op duel: Sora accepts a friend's duel, the 3-minute timer starts, they trade Keyblade combos and the loser gets 'You lose...'">
+
 Known issues for this release are on its [release page](https://github.com/tvllerr/legend-of-kairi/releases/tag/v0.3.0-alpha).
 
 ## Steam Deck / Linux
