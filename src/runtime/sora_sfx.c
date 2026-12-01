@@ -282,6 +282,13 @@ int sora_sfx_play_at(int id, float gain, const float pos[3]) {
     return start(id, gain, pan, false, -1);
 }
 
+// (s293 mpsec5 LOW) a friend's sound (sora_net_avatar.h): a sound that loops is refused (a loop never gives way to a new
+// voice and nothing here stops it: a friend's 16 loop ids took every voice for good); gain as start's (> 0), at most 4
+int sora_sfx_play_at_net(int id, float gain, const float pos[3]) {
+    if (id < 0 || !init() || (uint32_t)id >= G.h->n_sounds || G.snd[id].loop || !(gain > 0)) return -1;
+    return sora_sfx_play_at(id, gain > 4.0f ? 4.0f : gain, pos);
+}
+
 void sora_sfx_stop(int h) {
     if (!init()) return;
     SDL_LockMutex(G.lock);

@@ -25,6 +25,7 @@
 #include "sora_net_peer.h"
 #include "sora_duel_core.h"
 #include "duelglue_api.h"
+#include "sora_duel_att.h"  // (s311 duelprompt: DU_ATT_HOLD_MS)
 
 static int fails, runs;
 #define CHECK(c) do { runs++; if (!(c)) fails++, printf("FAIL line %d: %s\n", __LINE__, #c); } while (0)
@@ -65,6 +66,8 @@ static void wire(const DgGame *g, int k, uint8_t from_player, const NetDuelMsg *
     CHECK(n > 0);
     g->recv(k, b, n, now);
 }
+// (s309) every packet deliver() saw, by sender (0 = A, 1 = B) and op, lost ones too
+static int g_sent[2][8];
 // everything `from` sent goes to `to` (as slot k there); drop_op != 0: that op is lost on the way
 static void deliver(const DgGame *from, const DgGame *to, int k, uint64_t now, int drop_op) {
     for (int i = 0; i < from->ntx(); i++) {
@@ -72,7 +75,9 @@ static void deliver(const DgGame *from, const DgGame *to, int k, uint64_t now, i
         NetDuelMsg m;
         uint8_t pl;
         uint16_t sq;
-        if (drop_op && net_unpack_duel(p->b, p->n, &pl, &sq, &m) && m.op == drop_op) continue;
+        bool ok = net_unpack_duel(p->b, p->n, &pl, &sq, &m);
+        if (ok && m.op < 8) g_sent[from == A ? 0 : 1][m.op]++;
+        if (drop_op && ok && m.op == drop_op) continue;
         to->recv(k, p->b, p->n, now);
     }
     from->tx_clear();
@@ -426,6 +431,275 @@ static void l12_tests(void) {
     // Sora mode off takes the same way out (du_frame: !g_on) -- not reachable from the API here; duel 0 covers the branch
 }
 
+// ---- (s309 duel UDP gap) the same duel over the mod's own UDP path (GitHub multiplayer), not only in a Melty room ----
+// DGT_UDP_REL = keyed UDP with its reliable layer (every GitHub room: the room key is required, netrel 1): the duel's packets
+// go ONCE, as in a Melty room (net_rel_path true). DGT_UDP_RAW = the path without it (netrel 0): each ANSWER / HIT / END /
+// TIME / PULL goes DU_RESENDS more times (sora_net_duel.h net_duel_tick) and the receiver takes each ONE time.
+static const char *const TR_NAME[3] = {"Melty room", "keyed UDP (reliable)", "UDP without the reliable layer"};
+static void two_setup_tr(int tr) {
+    two_setup();
+    A->transport(tr), B->transport(tr);
+    memset(g_sent, 0, sizeof g_sent);
+}
+static void u1_one(int tr) {
+    int copies = tr == DGT_UDP_RAW ? 1 + DU_RESENDS : 1;
+    two_setup_tr(tr);
+    uint64_t t = two_start();
+    for (int i = 0; i < 35 && (A->view().phase != DU_FIGHT || B->view().phase != DU_FIGHT); i++) tick(t += 100, 0);
+    CHECK(A->view().phase == DU_FIGHT && B->view().phase == DU_FIGHT);
+    CHECK(g_sent[0][NDO_ASK] == 1);             // (an ASK is never sent again: no answer = "No answer", ask again)
+    CHECK(g_sent[1][NDO_ANSWER] == copies);     // (B's accept: once, or with its copies)
+    CHECK(log_count(A, "accepted\n") == 1);     // (A took the accept ONE time)
+    // A's spell lands on B (du_spell's own clock = GetTickCount64: its copies are due on that clock)
+    float him[3] = {3, 0, 0};
+    int b0 = B->view().life;
+    CHECK(A->spell(0, 100, him, 1.0f, -1.0f, 2.0f));
+    uint64_t rt = GetTickCount64();
+    A->tick(rt + 100), A->tick(rt + 200), A->tick(rt + 300);
+    deliver(A, B, 0, t, 0);
+    tick(t += 100, 0);
+    CHECK(g_sent[0][NDO_HIT] == copies);
+    CHECK(B->view().nhits_taken == 1 && B->view().life < b0 && B->view().life > 1);  // (the copies change nothing)
+    int b1 = B->view().life;
+    for (int i = 0; i < 3; i++) tick(t += 100, 0);
+    CHECK(B->view().life == b1);
+    // the KO: B at 2 HP takes the next hit; B's END (KO, lose) reaches A once (or its copies, taken once)
+    B->life(2);
+    CHECK(A->spell(0, 100, him, 1.0f, -1.0f, 2.0f));
+    rt = GetTickCount64();
+    A->tick(rt + 100), A->tick(rt + 200), A->tick(rt + 300);
+    deliver(A, B, 0, t, 0);
+    for (int i = 0; i < 4; i++) tick(t += 100, 0);
+    DgView va = A->view(), vb = B->view();
+    CHECK(vb.phase == DU_OVER && vb.result == DUR_LOSE && vb.reason == DUE_KO && vb.nhits_taken == 2);
+    CHECK(va.phase == DU_OVER && va.result == DUR_WIN && va.reason == DUE_KO);
+    CHECK(g_sent[1][NDO_END] == copies && g_sent[0][NDO_END] == 0);  // (A ended on B's END: A sends none back)
+    CHECK(log_count(A, "] over: ") == 1 && log_count(B, "] over: ") == 1);
+    CHECK(!strcmp(va.banner, "You win!") && !strcmp(vb.banner, "You lose..."));
+    if (tr == DGT_UDP_RAW) CHECK(A->resent() == DU_RESENDS * 2 && B->resent() == DU_RESENDS * 2);  // (A: 2 HITs; B: ANSWER + END)
+    else CHECK(A->resent() == 0 && B->resent() == 0);  // (a Melty room / the reliable layer: no own copies)
+    CHECK(!LOGGED(A, "queue is full") && !LOGGED(B, "queue is full"));
+    printf("  U1 %s: ASK %d ANSWER %d HIT %d END %d sent; resent A %d B %d\n", TR_NAME[tr], g_sent[0][NDO_ASK], g_sent[1][NDO_ANSWER],
+           g_sent[0][NDO_HIT], g_sent[1][NDO_END], A->resent(), B->resent());
+}
+static void u2_time(int tr) {
+    // the time limit on both (dueltime 20 each): TIME both ways, one result on both games
+    int copies = tr == DGT_UDP_RAW ? 1 + DU_RESENDS : 1;
+    two_setup_tr(tr);
+    A->live_key("dueltime", 20), B->live_key("dueltime", 20);
+    uint64_t t = two_start();
+    A->life(40), B->life(20);
+    for (int i = 0; i < 400 && (A->view().phase != DU_OVER || B->view().phase != DU_OVER); i++) tick(t += 100, 0);
+    for (int i = 0; i < 4; i++) tick(t += 100, 0);
+    DgView va = A->view(), vb = B->view();
+    CHECK(va.phase == DU_OVER && va.reason == DUE_TIME && va.result == DUR_WIN);
+    CHECK(vb.phase == DU_OVER && vb.reason == DUE_TIME && vb.result == DUR_LOSE);
+    CHECK(g_sent[0][NDO_TIME] == copies && g_sent[1][NDO_TIME] == copies);
+    CHECK(!LOGGED(A, "no TIME from copy2") && !LOGGED(B, "no TIME from PC"));
+}
+static void u3_slot_moves(void) {
+    // keyed UDP: his slot follows his live address (sora_net_udp.h nudp_slot_follow: same slot, new ip:port) mid-fight: the duel
+    // goes on, our next HIT goes to where he is now
+    two_setup_tr(DGT_UDP_REL);
+    uint64_t t = two_start();
+    for (int i = 0; i < 35 && A->view().phase != DU_FIGHT; i++) tick(t += 100, 0);
+    tick(t += 100, 0);
+    A->peer_addr(0, 0x0A0000F7u, 41641);  // (after the tick: the harness' peer() puts the old address back)
+    A->frame(t += 50);
+    CHECK(A->view().phase == DU_FIGHT);
+    float him[3] = {3, 0, 0};
+    CHECK(A->spell(0, 100, him, 1.0f, -1.0f, 2.0f));
+    bool to_new = false;
+    for (int i = 0; i < A->ntx(); i++) to_new = to_new || (A->tx(i)->ip == 0x0A0000F7u && A->tx(i)->port == 41641);
+    CHECK(to_new);
+    deliver(A, B, 0, t, 0);
+    tick(t += 100, 0);
+    CHECK(B->view().nhits_taken == 1 && B->view().phase == DU_FIGHT);
+}
+static void u4_snaps_stop(void) {
+    // keyed UDP: his SNAPs stop mid-fight (his game froze / his link stalled) while his slot lives on (UDP drops it after 10 s
+    // quiet, NET_DROP_MS): the duel ends DU_PEER_MS after his LAST SNAP's arrival, not at the slot's drop
+    two_setup_tr(DGT_UDP_REL);
+    uint64_t t = two_start();
+    for (int i = 0; i < 35 && A->view().phase != DU_FIGHT; i++) tick(t += 100, 0);
+    CHECK(A->view().phase == DU_FIGHT);
+    uint64_t last = t;
+    A->peer_snap(0, NF_DUEL, 100, last);  // (his last SNAP, NF_DUEL set)
+    uint64_t over_at = 0;
+    for (int i = 0; i < 100 && !over_at; i++) {
+        A->frame(t += 100);  // (nothing from B any more; his slot stays)
+        if (A->view().phase == DU_OVER) over_at = t;
+    }
+    CHECK(over_at >= last + DU_PEER_MS && over_at <= last + DU_PEER_MS + 200);
+    CHECK(A->view().result == DUR_WIN && A->view().reason == DUE_GONE);
+    CHECK(LOGGED(A, "copy2's game shows no duel for 3 s: it left (you win)"));
+}
+// (s309 duelhorseall) "Duel" next to a horse BotW's enemy list never holds (GameRomHorse*: the s309 UDP lab's labhorse 1.68 m away)
+static int prompt_with(float horse_m, int all, int horse_key, int *scans, uint64_t *press_left) {
+    A->reset(1);
+    if (all >= 0) CHECK(A->live_key("duelhorseall", all));
+    if (horse_key >= 0) CHECK(A->live_key("duelhorse", horse_key));
+    A->own_horse(horse_m);
+    uint64_t now = GetTickCount64();
+    float ahead[3] = {0, 0, 2};
+    A->peer(0, 2, "copy2", ahead, PEER_LIVE, false, 0, 100, now);
+    A->idle_long();
+    uint64_t press = 0, held = 0;
+    A->input(&press, &held, true);
+    int p = A->view().prompt;
+    press = held = 2;  // (Triangle: the stub's BTN_CLIMB)
+    A->input(&press, &held, true);
+    if (press_left) *press_left = press;
+    *scans = A->horse_scans();
+    return p;
+}
+static void u5_horse(void) {
+    int sc;
+    uint64_t left;
+    CHECK(prompt_with(1.7f, -1, -1, &sc, &left) == 1 && sc == 0 && left == 0);  // (key 0, the default: "Duel" as before, no walk)
+    CHECK(A->view().phase == DU_ASKING && sent_n(A, NDO_ASK) == 1);              // (the s309 lab: X asked a duel)
+    CHECK(prompt_with(1.7f, 1, -1, &sc, &left) == 0 && left == 2);              // (key 1: no "Duel", X stays BotW's: the mount)
+    CHECK(A->view().phase == DU_IDLE && A->ntx() == 0 && sc == 1);             // (one walk: the 2nd input inside DU_OWN_HORSE_MS)
+    CHECK(LOGGED(A, "duelhorseall 1 (duelhorse also sees GameRomHorse*"));
+    CHECK(prompt_with(5.5f, 1, -1, &sc, &left) == 1 && left == 0);              // (beyond duelhorse 5 m: "Duel")
+    CHECK(prompt_with(4.9f, 1, -1, &sc, &left) == 0);
+    CHECK(prompt_with(-1.0f, 1, -1, &sc, &left) == 1 && sc == 1);               // (no such horse found: "Duel")
+    CHECK(prompt_with(1.7f, 1, 0, &sc, &left) == 1 && sc == 0);                 // (duelhorse 0 = as before: no walk either)
+    A->reset(1);
+    CHECK(A->live_key("duelhorseall", 0) && LOGGED(A, "duelhorseall 0 (off: as before"));
+    // his ASK with a horse next to us still gets "Accept Duel" (the duelhorse rule is for OUR "Duel" prompt only)
+    A->reset(1);
+    A->live_key("duelhorseall", 1);
+    A->own_horse(1.7f);
+    uint64_t now = GetTickCount64();
+    float ahead[3] = {0, 0, 2};
+    A->peer(0, 2, "copy2", ahead, PEER_LIVE, false, 0, 100, now);
+    NetDuelMsg m = ask_msg(0x5001);
+    A->on_msg(0, &m, now);
+    uint64_t press = 0, held = 0;
+    A->input(&press, &held, true);
+    CHECK(A->view().phase == DU_ASKED && A->view().prompt == 2);
+}
+// (s311 duelprompt) BotW's own A action (the s310 lab: the shrine elevator's "Examine", copy2 2.7 m in front) keeps Triangle:
+// no "Duel" / "Accept Duel" while it is up (or within DU_ATT_HOLD_MS), the press goes on to BotW, nothing asked or accepted
+#define ATT_CHECK 0x1800010u  // AttActionCode Check = "Examine"
+#define ATT_TALK 0x1800001u
+static int att_prompt(uint32_t code, bool log, uint64_t *press_left) {
+    A->reset(1);
+    if (log) A->live_key("duellog", 1);
+    A->botw_action(code);
+    uint64_t now = GetTickCount64();
+    float ahead[3] = {0, 0, 2.7f};
+    A->peer(0, 2, "copy2", ahead, PEER_LIVE, false, 0, 100, now);
+    A->idle_long();
+    A->log_clear();
+    uint64_t press = 0, held = 0;
+    A->input(&press, &held, true);
+    int p = A->view().prompt;
+    press = held = 2;  // (Triangle: the stub's BTN_CLIMB)
+    A->input(&press, &held, true);
+    *press_left = press;
+    return p;
+}
+static void u6_botw_action(void) {
+    uint64_t left;
+    CHECK(att_prompt(0, true, &left) == 1 && left == 0);  // (nothing of BotW's: "Duel" as before, X asks)
+    CHECK(A->view().phase == DU_ASKING && sent_n(A, NDO_ASK) == 1);
+    CHECK(att_prompt(ATT_CHECK, true, &left) == 0 && left == 2);  // (Examine up: no "Duel", X stays BotW's)
+    CHECK(A->view().phase == DU_IDLE && A->ntx() == 0);
+    CHECK(LOGGED(A, "BotW's own A action is up (Check): no \"Duel\" prompt (Triangle stays BotW's)"));
+    CHECK(log_count(A, "BotW's own A action is up") == 1);  // (one line per 5 s, not per frame)
+    CHECK(att_prompt(ATT_TALK, false, &left) == 0 && left == 2 && !LOGGED(A, "BotW's own A action"));  // (duellog 0: quiet)
+    CHECK(att_prompt(0x1800000u, false, &left) == 1 && left == 0);  // (None in the list = no action: "Duel")
+    CHECK(att_prompt(0x1800000u + 42, false, &left) == 1 && left == 0);  // (an odd code: not trusted, "Duel")
+    // the hold: the list empties for a read (calc's clear + refill), Triangle still is BotW's for DU_ATT_HOLD_MS
+    CHECK(att_prompt(ATT_CHECK, false, &left) == 0);
+    A->botw_action(0);
+    uint64_t press = 2, held = 2;
+    A->input(&press, &held, true);
+    CHECK(press == 2 && A->view().phase == DU_IDLE && A->ntx() == 0);
+    Sleep(DU_ATT_HOLD_MS + 60);
+    press = 0, held = 0;
+    A->input(&press, &held, true);
+    CHECK(A->view().prompt == 1);  // (the hold is over: "Duel" again)
+    press = held = 2;
+    A->input(&press, &held, true);
+    CHECK(press == 0 && A->view().phase == DU_ASKING);
+    // his ASK while Examine is up: "Accept Duel" waits (no accept from that Triangle, the ask stays), then works once it is gone
+    A->reset(1);
+    A->botw_action(ATT_CHECK);
+    uint64_t now = GetTickCount64();
+    float ahead[3] = {0, 0, 2};
+    A->peer(0, 2, "copy2", ahead, PEER_LIVE, false, 0, 100, now);
+    NetDuelMsg m = ask_msg(0x5002);
+    A->on_msg(0, &m, now);
+    press = held = 2;
+    A->input(&press, &held, true);
+    CHECK(press == 2 && A->view().phase == DU_ASKED && A->view().prompt == 2 && sent_n(A, NDO_ANSWER) == 0);
+    A->botw_action(0);
+    Sleep(DU_ATT_HOLD_MS + 60);
+    press = held = 2;
+    A->input(&press, &held, true);
+    CHECK(press == 0 && sent_n(A, NDO_ANSWER) == 1);
+    // "duel diag" names it
+    A->reset(1);
+    A->peer(0, 2, "copy2", ahead, PEER_LIVE, false, 0, 100, GetTickCount64());
+    A->botw_action(ATT_CHECK);
+    A->log_clear();
+    A->live_line("duel diag");
+    CHECK(LOGGED(A, "diag BotW's own A action: Check (BLOCKS: the duel prompts yield, Triangle stays BotW's)"));
+    A->botw_action(0);
+    A->log_clear();
+    A->live_line("duel diag");
+    CHECK(LOGGED(A, "diag BotW's own A action: none (ok)"));
+}
+// (s310 dueldiag) "duel diag": one line per friend with the prompt checks; read-only (no phase / key / scan state changes)
+static void d1_diag(void) {
+    uint64_t now = GetTickCount64();
+    float f[3] = {4.5f, 0.3f, 0};  // 4.5 m east, 0.3 m up: Sora faces +z = 90 deg off
+    A->reset(1);
+    A->peer(0, 2, "copy2", f, PEER_LIVE, false, 0, 100, now);
+    A->idle_long();
+    A->log_clear();
+    CHECK(A->live_line("duel diag"));
+    CHECK(LOGGED(A, "diag friend 1 \"copy2\": dist 4.5 m (near 6.0: ok), facing 90 deg (max 60: NOT FACING), dy 0.3 m (max 3: ok), flags 0x0 (ok), rides no,"));
+    CHECK(LOGGED(A, "phase idle") && LOGGED(A, "gate ok") && LOGGED(A, "cooldown 0.0 s") && LOGGED(A, "duelhorse none near") && LOGGED(A, "duelride ok") && LOGGED(A, "duelhorseall off"));
+    CHECK(A->view().phase == DU_IDLE && A->ntx() == 0);
+    A->face(1.5707963f);  // facing east now
+    A->own_horse(2.0f);
+    A->live_key("duelhorseall", 1);
+    A->log_clear();
+    A->live_line("duel diag");
+    CHECK(LOGGED(A, "facing 0 deg (max 60: ok)") && LOGGED(A, "duelhorseall BLOCKS (2.0 m)"));
+    A->peer(0, 2, "copy2", f, PEER_LIVE, false, NF_DOWNED, 100, now);
+    A->log_clear();
+    A->live_line("duel diag");
+    CHECK(LOGGED(A, "flags 0x") && LOGGED(A, "(BLOCKS)"));
+    A->peer(0, 2, "copy2", f, PEER_LIVE, true, 0, 100, now);  // hidden = another map
+    A->log_clear();
+    A->live_line("duel diag");
+    CHECK(LOGGED(A, "diag friend 1 \"copy2\": no pose drawn here"));
+    A->reset(1);
+    A->log_clear();
+    A->live_line("duel diag");
+    CHECK(LOGGED(A, "no friend in a slot"));
+    // the pure formatter: a far friend, a rider, our cooldown
+    DuPromptDiag g = {.slot = 2, .name = "x", .slot_ok = true, .have_pose = true, .dist = 9.0f, .near_m = 6.0f, .ang_deg = 10.0f, .dy = -4.0f, .he_rides = true,
+                      .phase = "idle", .gate = "ok", .cool_left_s = 2.5f, .horse_m = -1, .horse_cap = 5, .ride_why = DURB_PUPPET, .own_horse_m = -1};
+    char ln[640];
+    du_prompt_diag_fmt(ln, sizeof ln, &g);
+    CHECK(strstr(ln, "TOO FAR") && strstr(ln, "TOO HIGH/LOW") && strstr(ln, "rides BLOCKS") && strstr(ln, "cooldown 2.5 s") && strstr(ln, "BLOCKS (puppet near)"));
+    CHECK(fabsf(du_face_angle_deg((float[3]){0, 0, 0}, (float[2]){0, 1}, (float[3]){0, 0, -3}) - 180.0f) < 0.01f);
+}
+static void udp_tests(void) {
+    for (int tr = DGT_MELTY; tr <= DGT_UDP_RAW; tr++) u1_one(tr), u2_time(tr);
+    u3_slot_moves();
+    u4_snaps_stop();
+    u5_horse();
+    u6_botw_action();  // (s311)
+    d1_diag();  // (s310)
+}
+
 int main(void) {
     l6_tests();
     l8_tests();
@@ -433,6 +707,7 @@ int main(void) {
     l10_tests();
     l11_tests();
     l12_tests();
+    udp_tests();  // (s309)
     printf("duelglue_test: %d / %d passed\n", runs - fails, runs);
     return fails ? 1 : 0;
 }

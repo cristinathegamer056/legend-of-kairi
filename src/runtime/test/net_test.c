@@ -54,7 +54,8 @@ static void test_snap_roundtrip(void) {
         CHECK(r.ev[i].seq == 200 + i && r.ev[i].kind == (i & 1) && r.ev[i].id == 300 + i);
         CHECK(r.ev[i].pos[0] == 10.5f + i && r.ev[i].pos[1] == -2.0f && r.ev[i].pos[2] == 99.25f);
         CHECK(NEAR(r.ev[i].yaw, 1.0 + i, 0.0002));
-        CHECK(NEAR(r.ev[i].scale, 1.5, 1.5 * 0.025));  // (log scale byte: within 2.5%)
+        double want = (i & 1) ? 1.5 : NET_FX_SCALE_MAX;  // (s298 S3: an fx (kind 0) scale is clamped on receive)
+        CHECK(NEAR(r.ev[i].scale, want, want * 0.025));  // (log scale byte: within 2.5%)
     }
     // negative yaw comes back as the same angle in [0, 2 pi)
     s.yaw = -0.5f;
@@ -72,13 +73,14 @@ static void test_event_scale_range(void) {
         s.ev[0].scale = v[i];
         int n = net_pack_snap(&s, buf, sizeof buf);
         CHECK(n > 0 && net_unpack(buf, n, &type, &player, &seq, &r, name));
-        CHECK(NEAR(r.ev[0].scale / v[i], 1.0, 0.025));  // within 2.5% from fx scale 0.01 up to 8
+        CHECK(NEAR(net_scale_dec(net_scale_enc(v[i])) / v[i], 1.0, 0.025));  // the byte: within 2.5% from 0.01 up to 8
+        CHECK(v[i] > NET_FX_SCALE_MAX ? r.ev[0].scale == NET_FX_SCALE_MAX : NEAR(r.ev[0].scale / v[i], 1.0, 0.025));  // (s298 S3: an fx scale clamped to 0.1)
     }
     NetSnap s = sample_snap(1), r;
     s.ev[0].scale = 0;  // a silent sound / zero scale stays exactly 0
     int n = net_pack_snap(&s, buf, sizeof buf);
     CHECK(net_unpack(buf, n, &type, &player, &seq, &r, name) && r.ev[0].scale == 0);
-    s.ev[0].scale = 1.0f;  // full gain exact
+    s.ev[0].kind = 1, s.ev[0].scale = 1.0f;  // full gain exact (an sfx: s298 S3 clamps an fx scale to 0.1)
     n = net_pack_snap(&s, buf, sizeof buf);
     CHECK(net_unpack(buf, n, &type, &player, &seq, &r, name) && r.ev[0].scale == 1.0f);
 }
@@ -346,6 +348,27 @@ static void test_peer_restart(void) {
     peer_on_hello_seq(&p, 6, "Deck", 2, 400);
     NetSnap e = snap_at(3, 11, 0, 10, 0); e.player = 6;
     CHECK(peer_on_snap(&p, &e, 450) && p.n == 1);
+    // (neon #13 Part 1) 1-packet UDP reorder (SNAP N+1 before HELLO N) must NOT reset ring or evs; wraparound too; >256 behind still resets
+    NetPeer r; memset(&r, 0, sizeof r);
+    peer_on_hello(&r, 5, "Deck", 0);
+    NetSnap s1 = snap_at(100, 1, 0, 10, 0); s1.nev = 1; s1.ev[0].seq = 7; s1.ev[0].kind = 0; s1.ev[0].id = 3;
+    CHECK(peer_on_snap(&r, &s1, 100));
+    NetEvent evs[NET_MAX_EVENTS];
+    CHECK(peer_take_events(&r, &s1, evs) == 1 && net_ev_bit(&r.evs, 7));
+    NetSnap s2 = snap_at(101, 2, 0, 10, 0);
+    CHECK(peer_on_snap(&r, &s2, 150) && r.n == 2 && r.last_seq == 101);
+    peer_on_hello_seq(&r, 5, "Deck", 100, 160);
+    CHECK(r.n == 2 && r.last_seq == 101 && net_ev_bit(&r.evs, 7));
+    // wraparound reorder: last_seq=2, reordered HELLO seq=65535 (3 behind)
+    NetPeer w; memset(&w, 0, sizeof w);
+    peer_on_hello(&w, 5, "Deck", 0);
+    NetSnap w1 = snap_at(2, 3, 0, 10, 0);
+    CHECK(peer_on_snap(&w, &w1, 100) && w.n == 1);
+    peer_on_hello_seq(&w, 5, "Deck", 65535, 110);
+    CHECK(w.n == 1 && w.last_seq == 2);
+    // seq far behind (> 256): genuine restart still resets
+    peer_on_hello_seq(&r, 5, "Deck", 65000, 200);
+    CHECK(r.n == 0);
 }
 
 static void test_stale_snap_dropped(void) {
@@ -484,7 +507,7 @@ static void test_nonfinite_and_gain(void) {
     g.ev[2].kind = 0, g.ev[2].scale = 20.0f;
     n = net_pack_snap(&g, buf, sizeof buf);
     CHECK(net_unpack(buf, n, &type, &player, &seq, &r, name));
-    CHECK(r.ev[0].scale == NET_GAIN_MAX && NEAR(r.ev[1].scale, 2.0, 0.07) && r.ev[2].scale > NET_GAIN_MAX);
+    CHECK(r.ev[0].scale == NET_GAIN_MAX && NEAR(r.ev[1].scale, 2.0, 0.07) && r.ev[2].scale == NET_FX_SCALE_MAX);  // (s298 S3: an fx scale is clamped too, to 0.1)
     // version helper
     NetSnap v = sample_snap(0);
     n = net_pack_snap(&v, buf, sizeof buf);
@@ -1306,7 +1329,53 @@ static void test_area_codec(void) {
     CHECK(!net_area_apart_txt("", "Dungeon012") && !net_area_apart_txt("MainField", "") && !net_area_apart_txt("", "") && !net_area_apart_txt(NULL, "MainField"));
 }
 
+// (s292 mpcore) NET_STORY (19) / NET_RTIME (20): the UDP room's types; NET_VERSION stays 12 (Melty's packets byte for byte);
+// the reader takes exact sizes only (more in rel_test.c: fuzz + the glue)
+static void test_story_rtime_types(void) {
+    CHECK(NET_VERSION == 12 && NET_STORY == 19 && NET_RTIME == 20);
+    static NetStoryMsg m, r;
+    memset(&m, 0, sizeof m);
+    m.op = NST_SET, snprintf(m.key, sizeof m.key, "sora.clock"), m.vlen = 3, m.v[0] = 1, m.v[1] = 2, m.v[2] = 3;
+    uint8_t b[NET_PKT_MAX];
+    int n = net_pack_story(7, 300, &m, b, sizeof b), type = 0;
+    uint8_t pl = 0; uint16_t sq = 0;
+    CHECK(n == NET_HDR + 2 + 10 + 2 + 3 && b[2] == 12 && b[3] == NET_STORY);
+    CHECK(net_unpack(b, n, &type, &pl, &sq, NULL, NULL) && type == NET_STORY && pl == 7 && sq == 300);
+    CHECK(net_unpack_story(b, n, &pl, &sq, &r) && r.op == NST_SET && !strcmp(r.key, "sora.clock") && r.vlen == 3 && r.v[2] == 3);
+    CHECK(!net_unpack(b, n - 1, &type, &pl, &sq, NULL, NULL) && !net_unpack(b, n + 1, &type, &pl, &sq, NULL, NULL));
+    b[NET_HDR] = 9;  // (an op we do not know)
+    CHECK(!net_unpack(b, n, &type, &pl, &sq, NULL, NULL));
+    n = net_pack_rtime(7, 1, NRT_ASK, 3, 1000.0, 0, b, sizeof b);
+    CHECK(n == 17 && net_unpack(b, n, &type, &pl, &sq, NULL, NULL) && type == NET_RTIME);
+    n = net_pack_rtime(7, 1, NRT_ANS, 3, 1000.0, 2000.5, b, sizeof b);
+    CHECK(n == 25 && net_unpack(b, n, &type, &pl, &sq, NULL, NULL) && !net_unpack(b, 17, &type, &pl, &sq, NULL, NULL));
+}
+
+static void test_ev_kind_clamp_14p1(void) {
+    NetSnap s;
+    memset(&s, 0, sizeof s);
+    s.player = 3, s.seq = 10, s.nev = 3;
+    s.ev[0].seq = 1, s.ev[0].kind = 0, s.ev[0].id = 5, s.ev[0].scale = 1.0f;
+    s.ev[1].seq = 2, s.ev[1].kind = 1, s.ev[1].id = 6, s.ev[1].scale = 2.0f;
+    s.ev[2].seq = 3, s.ev[2].kind = 2, s.ev[2].id = 7, s.ev[2].scale = 2.0f;
+    uint8_t buf[NET_PKT_MAX];
+    int n = net_pack_snap(&s, buf, (int)sizeof buf);
+    CHECK(n > 0);
+    // Forge ev[2] kind=5 and scale byte=255 (26.9x gain)
+    int ev2_off = NET_HDR + NET_SNAP_BODY + 2 * NET_EV_SIZE;
+    buf[ev2_off + 1] = 5;
+    buf[ev2_off + 18] = 255;
+    NetSnap out;
+    int type = 0;
+    uint8_t pl = 0;
+    uint16_t sq = 0;
+    bool ok = net_unpack_ex(buf, n, &type, &pl, &sq, &out, NULL, NULL, NULL);
+    CHECK(ok && type == NET_SNAP);
+    CHECK(out.nev == 2 && out.ev[0].kind == 0 && out.ev[1].kind == 1);
+}
+
 int main(void) {
+    test_story_rtime_types();
     test_area_codec();
     test_edmg_codec();
     test_edmg_seq_dedupe();
@@ -1357,6 +1426,7 @@ int main(void) {
     test_bones_sample();
     test_skate_wire();
     test_fire_codec();
+    test_ev_kind_clamp_14p1();
     printf("net_test: %d/%d passed, %d fails\n", runs - fails, runs, fails);
     return fails != 0;
 }

@@ -26,6 +26,11 @@ static struct {
 static SoraHudQuad g_camp_q[CAMP_QUADS];
 static int dbm_set(int row, int val, const char *why);
 static int dbm_state(int row);  // (s140 dbgmenu, sora_dbgmenu.h)
+#if SORA_COOPDBG
+static void dbc_menu_vals(CpVals *v);                       // (s293 dbgcoop, sora_dbgcoop.h) the Co-op Tests rows' values + friend names
+static int dbc_menu_set(int i, int val, const char *why);  // (s293 dbgcoop) apply co-op row i; returns what is in force
+static void dbc_menu_tick(CampPage *pg, CpVals *v);         // (s293 dbgcoop) an open Debug page: the status rows read again, quietly
+#endif
 
 static void camp_load(void) {
     CAMP.tried = true;
@@ -184,7 +189,7 @@ static void cp_db_text_load_(void) {
         size_t vl = strlen(v);
         while (vl && (v[vl - 1] == '\n' || v[vl - 1] == '\r' || v[vl - 1] == ' ' || v[vl - 1] == '\t')) v[--vl] = 0;
         int row = -1;
-        for (int i = 0; i < CP_DB_ROWS && row < 0; i++) if (cp_db_same_(p, CP_DB_NAME[i])) row = i;
+        for (int i = 0; i < CP_DB_ROWS && row < 0; i++) if (cp_db_same_(p, cp_db_name_(i))) row = i;  // (s293: + the Co-op Tests rows)
         if (row < 0) { bad++; continue; }
         int k = 0;
         for (size_t i = 0; v[i] && k < 63; i++) {
@@ -245,7 +250,10 @@ static void camp_vals(CpVals *v) {
     v->db_real_lv = SL.lv;
     v->db_party_have = party_have_mask();  // (s220 members: who the Party 1 / 2 rows may offer)
     v->db_party_none = 1;  // (s233: the Party rows offer "None" after the characters)
-    for (int r = 0; r < CP_DB_ROWS; r++) v->db_v[r] = dbm_state(r);  // (s146: by backend row)  // (s140 dbgmenu: the Debug page)
+    for (int r = 0; r < CP_DB_BASE_ROWS; r++) v->db_v[r] = dbm_state(r);  // (s146: by backend row)  // (s140 dbgmenu: the Debug page)
+#if SORA_COOPDBG
+    dbc_menu_vals(v);  // (s293 dbgcoop: rows CP_DB_BASE_ROWS..)
+#endif
     v->kb_own = ul_kb_own_mask();  // (s89 kb: the picker lists the owned ones)
     v->arm_n = armor_worn(v->arm_name, v->arm_def);  // (s120 eqlook: the Armor rows; 0 = old exe / nothing named worn)
     {   // (s128 wpnmenu) Link's BotW weapon for the Weapons slot: only Sora's base form (not a Drive Form, Roxas or Mickey)
@@ -272,6 +280,7 @@ static void camp_vals(CpVals *v) {
             LOG("[sora] camp: BotW Weapons tab: %d pouch weapon%s Sora can swing\n", n, n == 1 ? "" : "s");
         }
     }
+    wpn_armor_repair();  // (s293 armor, live key armfix) an old save's slot with several worn marks keeps one, before the rows read them
     if (g_eqarmor) {  // (eqarmor) the three rows from the pouch (what is worn, "None" when nothing) + each slot's pieces
         int sum = 0;
         v->ar_on = 1, v->arm_n = 3;
@@ -407,9 +416,21 @@ static bool camp_frame(uint64_t present) {
         if (!g_camp_time) g_cp_steps = 1;
     }
     mw_pre();
+#if SORA_COOPDBG
+    if (CAMP.page.state == CP_OPEN) dbc_menu_tick(&CAMP.page, &CAMP.v);  // (s293 dbgcoop)
+#endif
     cp_tick(&CAMP.page, &CAMP.seq, &o, pause, press, kh_axis(g_ly), &CAMP.v, &out);
     camp_flags(&out);
     if (CAMP.page.state == CP_HANDOVER && st0 != CP_HANDOVER && g_bmswallow) g_camp_swallow = held;
+    if (CAMP.page.state == CP_HANDOVER && st0 != CP_HANDOVER && g_eqarmor) {  // (s293 queue 8c, log only) the pouch's worn marks as
+        uint64_t it[CP_AR_MAX]; uint8_t df[CP_AR_MAX], eq[CP_AR_MAX]; char nm[CP_AR_MAX][24], ac[CP_AR_MAX][24];  // BotW's menu gets them:
+        int we[3] = {0, 0, 0}, pn[3];                                                // 1 per slot = the data is right (a menu
+        for (int a = 0; a < 3; a++) {                                                // showing more = its own screen state)
+            pn[a] = armor_pouch_list(a, it, df, eq, nm, ac, CP_AR_MAX, NULL);
+            for (int k = 0; k < pn[a]; k++) we[a] += eq[k] != 0;
+        }
+        LOG("[sora] camp: handover to BotW's menu: armor pouch %d head, %d body, %d legs pieces, worn marks %d %d %d\n", pn[0], pn[1], pn[2], we[0], we[1], we[2]);
+    }
     if (out.ab_set) {  // (s83) the Abilities page equipped / unequipped one: keep it, and the Status AP, now
         AB.on = CAMP.v.ab_on = out.ab_on;
         CAMP.v.st[0].ap_used = ab_used(AB.on);
@@ -431,7 +452,21 @@ static bool camp_frame(uint64_t present) {
         CAMP.db_stale = false;
     }
     if (out.db_set) {  // (s140 dbgmenu) the Debug page changed a row: apply it, show what is really in force
-        int row = out.db_set - 1, got = dbm_set(row, out.db_val, "camp Debug Menu");
+        int row = out.db_set - 1, got;
+#if SORA_COOPDBG
+        if (row >= CP_DB_BASE_ROWS) {  // (s293 dbgcoop) a Co-op Tests row: its own handler (never dbm_set: nothing is saved)
+            got = dbc_menu_set(row - CP_DB_BASE_ROWS, out.db_val, "camp Co-op Tests");
+            memcpy(CAMP.v.db_v + CP_DB_BASE_ROWS, CAMP.page.db_v + CP_DB_BASE_ROWS, sizeof(int) * DBC_N);  // (the page's Friend pick)
+            dbc_menu_vals(&CAMP.v);  // (the status rows / names read again too)
+            memcpy(CAMP.page.db_v + CP_DB_BASE_ROWS, CAMP.v.db_v + CP_DB_BASE_ROWS, sizeof(int) * DBC_N);
+            memcpy(CAMP.page.db_fname, CAMP.v.db_fname, sizeof CAMP.page.db_fname);
+            if (DBC_ROWS[row - CP_DB_BASE_ROWS].kind == DBC_K_FRIEND && got >= 0) CAMP.page.db_v[row] = CAMP.v.db_v[row] = got;
+            CAMP.page.db_rebuild = 1;
+            if (got != out.db_val) out.se = CP_SE_ERROR;
+        } else
+#endif
+        {   // (the Debug page's own rows)
+        got = dbm_set(row, out.db_val, "camp Debug Menu");
         CpVals *cv = &CAMP.v;
         if (row >= 0 && row < CP_DB_ROWS) CAMP.page.db_v[row] = cv->db_v[row] = got;
         if ((row == 10 || row == 11) && 21 - row < CP_DB_ROWS)  // (s267 co-op: a pick may have emptied the other Party row: show it)
@@ -440,6 +475,7 @@ static bool camp_frame(uint64_t present) {
         CAMP.db_stale = true;  // the other pages' values (abilities, stats, Keyblades) follow the new level / unlocks: refreshed when the page goes back
         if (got != out.db_val) out.se = CP_SE_ERROR;  // refused (debugall is ON)
         LOG("[dbgmenu] camp: row %d -> %d%s\n", row, got, got != out.db_val ? " (refused)" : "");
+        }
     }
     if (out.wpn_set) {  // (s128 wpnmenu) the Equipment picker chose the BotW weapon (1) or a Keyblade in the Weapons slot (2)
         wpn_menu_pick(out.wpn_set == 1);

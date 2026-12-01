@@ -11,10 +11,10 @@ TMP = "D:/SoraBotW/sb/tmp184"
 TOP = "Legend of Kairi 0.1.9-alpha"
 
 
-def make_zip(path, ver="0.1.9-alpha", extra=None, release="Legend of Kairi"):
-    top = "Legend of Kairi " + ver
+def make_zip(path, ver="0.1.9-alpha", extra=None, release="Legend of Kairi", multi=False):
+    top = "Legend of Kairi " + ver + (" Multiplayer" if multi else "")
     with zipfile.ZipFile(path, "w") as z:
-        z.writestr(top + "/manifest.json", json.dumps({"release": release, "version": ver}))
+        z.writestr(top + "/manifest.json", json.dumps(dict({"release": release, "version": ver}, **({"multiplayer": True} if multi else {}))))
         z.writestr(top + "/tools/installer/installer.py", "print(1)")
         z.writestr(top + "/kit/python/pythonw.exe", "x")
         for n in extra or []:
@@ -34,11 +34,12 @@ class T(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(TMP, ignore_errors=True)
 
-    def release(self, ver, zp=None, digest="auto", draft=False, pre=False, sig="auto"):
-        name = "Legend-of-Kairi-%s.zip" % ver
+    def release(self, ver, zp=None, digest="auto", draft=False, pre=False, sig="auto", multi=False, zip_multi=None):
+        # (s293 twopkg) multi = the multiplayer asset name; zip_multi = what the zip's manifest says (default: the same)
+        name = "Legend-of-Kairi-%s%s.zip" % (ver, "-multiplayer" if multi else "")
         zp = zp or os.path.join(self.srv, name)
         if not os.path.exists(zp):
-            make_zip(zp, ver)
+            make_zip(zp, ver, multi=multi if zip_multi is None else zip_multi)
         data = open(zp, "rb").read()
         a = {"name": name, "size": len(data), "browser_download_url": pathlib.Path(zp).as_uri()}
         if digest == "auto":
@@ -76,6 +77,45 @@ class T(unittest.TestCase):
         self.assertIn(os.path.normpath(new), out)
         self.assertTrue(os.path.isfile(os.path.join(new, "manifest.json")))
         self.assertFalse(os.path.exists(os.path.join(self.dl(), "Legend-of-Kairi-0.1.9-alpha.zip")))
+
+    # (s293 twopkg) the two downloads of one release: each install takes only its own kind
+    def both(self, ver):
+        sp, mp = self.release(ver), self.release(ver, multi=True)
+        return dict(sp, assets=mp["assets"] + sp["assets"])     # the multiplayer assets listed first: never taken by a single-player install
+
+    def got_kind(self):
+        return json.load(open(os.path.join(self.dl(), "n", "manifest.json"))).get("multiplayer") is True
+
+    def test_track_single_player(self):
+        rc, out = self.run_su([self.both("0.3.0-alpha")], "--yes", "--no-launch")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.got_kind(), out)
+        self.assertIn("(single player) is available", out)
+
+    def test_track_multiplayer(self):
+        pathlib.Path(self.root, "manifest.json").write_text(json.dumps({"release": "Legend of Kairi", "version": "0.3.0-alpha", "multiplayer": True}))
+        rc, out = self.run_su([self.both("0.3.1-alpha")], "--yes", "--no-launch")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.got_kind(), out)
+        self.assertIn("(multiplayer) is available", out)
+
+    def test_track_multiplayer_never_takes_single(self):
+        pathlib.Path(self.root, "manifest.json").write_text(json.dumps({"release": "Legend of Kairi", "version": "0.3.0-alpha", "multiplayer": True}))
+        rc, out = self.run_su([self.release("0.3.1-alpha"), self.release("0.3.0-alpha", multi=True)], "--yes", "--no-launch")
+        self.assertEqual(rc, 2, out)        # only 0.3.0 has a multiplayer zip: up to date, the newer single-player zip is not taken
+        self.assertIn("(multiplayer) is up to date (newest on GitHub: 0.3.0-alpha)", out)
+        rc, out = self.run_su([self.release("0.3.1-alpha")], "--yes", "--no-launch")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("downloadable multiplayer release", out)
+        self.assertFalse(os.path.exists(os.path.join(self.dl(), "n")))
+
+    def test_track_kind_mismatch_refused(self):
+        # a single-player zip uploaded under the multiplayer name (a packaging slip): signed, checksum fine, still refused
+        pathlib.Path(self.root, "manifest.json").write_text(json.dumps({"release": "Legend of Kairi", "version": "0.3.0-alpha", "multiplayer": True}))
+        rc, out = self.run_su([self.release("0.3.1-alpha", multi=True, zip_multi=False)], "--yes", "--no-launch")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is the single player one, but this install is multiplayer", out)
+        self.assertFalse(os.path.exists(os.path.join(self.dl(), "n")))
 
     def test_check_writes_nothing(self):
         rc, out = self.run_su([self.release("0.1.9-alpha")], "--check")
@@ -244,7 +284,7 @@ class T(unittest.TestCase):
             for url in ("https://evil.example/releases/download/v9/Legend-of-Kairi-9.0.0.zip", "http://github.com/tvllerr/legend-of-kairi/releases/download/v9/x.zip",
                         "https://github.com/someoneelse/legend-of-kairi/releases/download/v9/x.zip", pathlib.Path(self.srv, "x.zip").as_uri()):
                 asset = {"name": "Legend-of-Kairi-9.0.0.zip", "size": 10, "browser_download_url": url, "digest": "sha256:" + "0" * 64}
-                selfupdate.find_newest = lambda api, asset=asset: ("v9.0.0", "9.0.0", asset, dict(asset, name=asset["name"] + ".sig"))
+                selfupdate.find_newest = lambda api, multi=False, asset=asset: ("v9.0.0", "9.0.0", asset, dict(asset, name=asset["name"] + ".sig"))
                 a = argparse.Namespace(root=self.root, api=selfupdate.API, check=False, yes=True, force=False, no_launch=True, keys=selfupdate.PUBKEYS)
                 with self.assertRaises(selfupdate.Fail) as cm:
                     selfupdate.run(a)

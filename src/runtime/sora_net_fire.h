@@ -11,17 +11,20 @@ static bool g_net_fire = true, g_net_fire_en = false, g_net_fire_log = true, g_n
 // or fireworld 0 here, -2 the exe has no fire functions
 static int fire_world_remote(const float c[3], bool last, bool burst, float r, float h, int who, int res[3]);
 #define NET_FIRE_RX_FRAME 8  // (s176 review: received entries applied per frame; the rest = capped, e.g. a socket full after a load)
+#define NET_FIRE_MAX_M 10.0f  // (neon #14 Part 2: sane upper bound for remote fire radius / height)
 
 #define NET_FIRE_QMAX 16
 static struct {
     NetFireEnt q[NET_FIRE_QMAX]; int nq;          // entries waiting for the next pump
     NetEdOut out[NET_EDMG_OUTQ]; int nout; uint16_t seq;
     int rx_left;  // (this frame's receive budget, refilled by net_fire_pump after net_recv_all)
+    NetLogRate log_rx;  // (neon #14 Part 2: rate-limit remote fire rx logs)
     struct { uint32_t tx_ent, tx_pkt, tx_send, tx_drop, tx_lost, rx_pkt, rx_dup, rx_bad, rx_ent, rx_lit, rx_spk, rx_bst, rx_off, rx_noworld, rx_nofn, rx_cap, rx_area; } st;  // (s191: rx_area = from a player on another map)
 } NETF = {.rx_left = NET_FIRE_RX_FRAME};
 
 static void net_fire_reset(uint64_t now) {
     NETF.nq = NETF.nout = 0, NETF.seq = (uint16_t)(now * 40503u >> 4), NETF.rx_left = NET_FIRE_RX_FRAME;
+    memset(&NETF.log_rx, 0, sizeof NETF.log_rx);
     memset(&NETF.st, 0, sizeof NETF.st);
 }
 
@@ -47,7 +50,7 @@ static void net_fire_pump(uint64_t now) {
         int len = net_pack_fire(NET.me, ++NETF.seq, NETF.q + off, k, b, (int)sizeof b);
         if (len <= 0) { NET.st.err++; continue; }
         NETF.st.tx_lost += (uint32_t)net_edout_push(NETF.out, &NETF.nout, b, len, now);
-        if (NET.melty && NETF.nout) NETF.out[NETF.nout - 1].rep = 1;  // (s187: a Melty room event is reliable: sent once, no repeats)
+        if (net_rel_path() && NETF.nout) NETF.out[NETF.nout - 1].rep = 1;  // (s292: or the UDP reliable layer)  // (s187: a Melty room event is reliable: sent once, no repeats)
         NETF.st.tx_pkt++, NETF.st.tx_ent += (uint32_t)k;
     }
     NETF.nq = 0;
@@ -77,15 +80,18 @@ static void net_fire_recv(int k, const uint8_t *buf, int n) {
         NETF.rx_left--;
         int who = e[i].flags >> NFRF_WHO_SHIFT & NFRF_WHO_MASK, res[3] = {0, 0, 0};
         bool last = (e[i].flags & NFRF_LAST) != 0, burst = (e[i].flags & NFRF_BURST) != 0;
-        int rc = fire_world_remote(e[i].pos, last, burst, e[i].r / 100.0f, e[i].h / 100.0f, who, res);
+        float fr = e[i].r / 100.0f, fh = e[i].h / 100.0f;
+        if (fr > NET_FIRE_MAX_M) fr = NET_FIRE_MAX_M;  // (neon #14 Part 2)
+        if (fh > NET_FIRE_MAX_M) fh = NET_FIRE_MAX_M;
+        int rc = fire_world_remote(e[i].pos, last, burst, fr, fh, who, res);
         if (rc == -1) NETF.st.rx_noworld++;
         else if (rc == -2) NETF.st.rx_nofn++;
         else NETF.st.rx_lit += (uint32_t)res[0], NETF.st.rx_spk += (uint32_t)res[1], NETF.st.rx_bst += (uint32_t)res[2];
-        if (g_net_fire_log) {
+        if (g_net_fire_log && net_lograte_ok(&NETF.log_rx, GetTickCount64(), NULL)) {
             if (rc == 0)
                 LOG("[net] fire rx peer %d (%s%s) at %.1f %.1f %.1f r %.2f h %.2f (seq %u) -> lit %d, sparks %d, bursts %d\n", k + 1,
-                    who == 0 ? "sora" : who == 1 ? "donald" : "other", last ? ", last" : "", e[i].pos[0], e[i].pos[1], e[i].pos[2], e[i].r / 100.0f,
-                    e[i].h / 100.0f, (unsigned)sq, res[0], res[1], res[2]);
+                    who == 0 ? "sora" : who == 1 ? "donald" : "other", last ? ", last" : "", e[i].pos[0], e[i].pos[1], e[i].pos[2], fr,
+                    fh, (unsigned)sq, res[0], res[1], res[2]);
             else
                 LOG("[net] fire rx peer %d (seq %u) -> ignored (%s)\n", k + 1, (unsigned)sq, rc == -1 ? "no world here (loading / menu / paused) or fireworld 0 here" : "this exe has no fire functions");
         }

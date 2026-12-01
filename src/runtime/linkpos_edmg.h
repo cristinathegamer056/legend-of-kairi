@@ -152,3 +152,52 @@ static inline int edmg_arg_get(const EdmgArgTab *t, uint64_t actor, uint64_t fra
         if (t->e[i].actor == actor && frame >= t->e[i].frame && frame - t->e[i].frame <= 1) { *f54 = t->e[i].f54, *f40 = t->e[i].f40; return 1; }
     return 0;
 }
+
+// ---- (neon #2) g_dmg_q local + remote queue helpers (shared by linkpos.c and host-tested by edmg_test.c) ----
+#define EDMG_LOCAL_TTL 240  // game frames a local Sora hit waits for addDamage before expiring
+typedef struct { uint64_t actor; int n, f54, f40; int rn, rkill; uint64_t rframe, lframe; uint32_t rhid; } EdmgQEnt;
+
+// Queue a local hit into q[0..cap-1]. Returns 1 if queued, 0 if invalid (!actor || n <= 0) or queue full.
+static inline int edmg_q_add_local(EdmgQEnt *q, int *nq, int cap, uint64_t actor, int n, int f54, int f40, uint64_t frame) {
+    if (!actor || n <= 0) return 0;
+    if (f54 <= 0) f54 = EDMG_F54_SMALL;
+    int i;
+    for (i = 0; i < *nq && q[i].actor != actor; i++) {}
+    if (i == *nq) {
+        if (*nq >= cap) return 0;
+        memset(&q[*nq], 0, sizeof q[0]);
+        q[*nq].actor = actor, q[*nq].f54 = EDMG_RIDE_F54_NONE, (*nq)++;
+    }
+    q[i].lframe = frame;   // (s305 review305 F1) every hit restarts the TTL: only a hit with no follow-up for EDMG_LOCAL_TTL expires
+    q[i].n += n;
+    edmg_f54_merge(&q[i].f54, &q[i].f40, f54, f40);
+    return 1;
+}
+
+// Remove any queued entry for a dead actor (die_note). Returns count removed.
+static inline int edmg_q_drop_actor(EdmgQEnt *q, int *nq, uint64_t actor) {
+    int dropped = 0;
+    for (int i = 0; i < *nq;) {
+        if (q[i].actor == actor) q[i] = q[--(*nq)], dropped++;
+        else i++;
+    }
+    return dropped;
+}
+
+// Expire stale remote rides (> EDMG_RIDE_TTL -> back to pend) and stale local hits (> EDMG_LOCAL_TTL).
+// Returns the number of expired remote rides.
+static inline int edmg_q_expire(EdmgQEnt *q, int *nq, EdmgPendTab *pend, uint64_t frame) {
+    int rem_exp = 0;
+    for (int i = 0; i < *nq;) {
+        if ((q[i].rn > 0 || q[i].rkill) && frame >= q[i].rframe && frame - q[i].rframe > EDMG_RIDE_TTL) {
+            if (pend && q[i].rhid)
+                edmg_pend_add(pend, q[i].rhid, q[i].rn, edmg_ride_f54(q[i].f54), q[i].f40, q[i].rkill, q[i].rframe);
+            rem_exp++;
+            q[i].rn = 0, q[i].rkill = 0;
+        }
+        if (q[i].n > 0 && frame >= q[i].lframe && frame - q[i].lframe > EDMG_LOCAL_TTL) q[i].n = 0;
+        if (q[i].n <= 0 && q[i].rn <= 0 && !q[i].rkill) q[i] = q[--(*nq)];
+        else i++;
+    }
+    return rem_exp;
+}

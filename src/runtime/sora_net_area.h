@@ -40,8 +40,14 @@ static void net_area_eval(int k, uint64_t now) {
     if (!sl->used) return;
     const char *his = net_area_of(k, now);
     bool hidden = net_area_apart_txt(NET.area, his);
-    if (hidden != sl->hidden || strcmp(his, sl->area_said_txt)) {
-        NETA.st.hid_changes += hidden != sl->hidden;
+    NETA.st.hid_changes += hidden != sl->hidden;
+    // (s292 mpsec) at most 10 of these lines in 10 s per slot: a friend whose packets flip his area every frame does not fill
+    // the log (the line catches up with where he is once the 10 s are over)
+    static uint64_t win_at[NET_MAX_PEERS];
+    static int win_n[NET_MAX_PEERS];
+    if (k >= 0 && k < NET_MAX_PEERS && (now >= win_at[k] + 10000 || now < win_at[k])) win_at[k] = now, win_n[k] = 0;
+    if ((hidden != sl->hidden || strcmp(his, sl->area_said_txt)) && k >= 0 && k < NET_MAX_PEERS && win_n[k] < 10) {
+        win_n[k]++;
         LOG("[net] area: peer \"%s\" is on %s (we are on %s): %s\n", sl->p.name[0] ? sl->p.name : "?", his[0] ? his : "(not known)",
             NET.area[0] ? NET.area : "(not known)", hidden ? "hidden" : "shown");
         snprintf(sl->area_said_txt, sizeof sl->area_said_txt, "%s", his);

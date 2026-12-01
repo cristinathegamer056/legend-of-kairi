@@ -18,12 +18,23 @@ static void test_learned(void) {
     CHECK(n == 4 && o[3] == AB_AUTO_WISDOM);
     CHECK(ab_idx(82) < 0 && ab_bit(82) == 0);  // appended rows hidden
     g_abilfix = 1;  // (s91) + the story Action abilities by LV, + Auto Limit / Master / Final at form LV2
+    g_chestfirst = 0;  // (s293: stale since s110) chestfirst 0 = the s91 list: Guard / Scan / Aerial Recovery / Dodge Roll at LV1
     n = ab_learned(LVAB, 1, 1, 1, 1, 1, 1, o);
-    CHECK(n == 3 && o[0] == 82 && o[1] == 138 && o[2] == 158);  // Guard / Scan / Aerial Recovery at LV1
+    CHECK(n == 4 && o[0] == 82 && o[1] == 138 && o[2] == 158 && o[3] == AB_DODGE_ROLL);
+    g_chestfirst = 1;  // (s110 default) Guard moves to CHESTFIRST_LV, Dodge Roll only with the paraglider (or Become Sora)
+    n = ab_learned(LVAB, 1, 1, 1, 1, 1, 1, o);
+    CHECK(n == 2 && o[0] == 138 && o[1] == 158);
+    n = ab_learned(LVAB, CHESTFIRST_LV, 1, 1, 1, 1, 1, o);
+    CHECK(n > 0 && o[n - 1] == AB_GUARD);  // Guard comes last at LV10
+    CHECK(ab_learned(LVAB, CHESTFIRST_LV - 1, 1, 1, 1, 1, 1, o) == n - 1);  // and not before
+    g_ab_glider = 1;
+    n = ab_learned(LVAB, 1, 1, 1, 1, 1, 1, o);
+    CHECK(n == 3 && o[0] == 138 && o[1] == 158 && o[2] == AB_DODGE_ROLL);
+    g_ab_glider = 0;
     n = ab_learned(LVAB, 99, 2, 2, 2, 2, 2, o);
     CHECK(n == 2 + 22 + 5);  // 390 402 (the dup / unknown skipped) + 22 story + 5 Auto
     CHECK(o[n - 1] == AB_AUTO_FINAL && o[n - 2] == AB_AUTO_MASTER && o[n - 3] == AB_AUTO_LIMIT);
-    CHECK(AB_N == 50 && ab_idx(539) == 49);
+    CHECK(AB_N == 51 && ab_idx(539) == 49 && ab_idx(AB_DODGE_ROLL) == 50);  // (s110) Dodge Roll appended as row 50
 }
 
 static void test_mask64(void) {  // (s91 review) bits >= 32 everywhere

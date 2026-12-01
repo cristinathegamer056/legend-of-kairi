@@ -37,7 +37,7 @@
 #include "sora_warp_core.h"
 
 #define WARP_NOTE_SCALE 0.5f  // the sys font as kairi-diag's notice (24 px -> 12 in KH2's 416 px frame)
-#define WARP_NOTE_NQ 64
+#define WARP_NOTE_NQ 128
 #define WARP_SLOT_TEST_MS 60000  // live warpslot: 60 s to open the map and travel to the medallion by hand before the slot goes back
 static int g_warp_nx = -1, g_warp_ny = 34;
 
@@ -81,7 +81,7 @@ static struct {
     uint32_t nwarps;
     // the friend's note
     uint64_t note_t0;
-    char note[48];
+    char note[112];
     SoraHudQuad q[WARP_NOTE_NQ];
     int nq;
     bool note_sent;
@@ -408,15 +408,19 @@ static void warp_on_spot(int k, const NetWarpMsg *m) {
 static void warp_note_compose(float alpha) {
     WP.nq = 0;
     if (!CAMP.ok) return;
-    uint8_t m[64];
+    uint8_t m[112];
     int n = 0;
-    for (int i = 0; WP.note[i] && n < 60; i++) {
+    for (int i = 0; WP.note[i] && n < 108; i++) {
         uint8_t b = WP.note[i] == ' ' ? 0x01 : cs_ascii(&CAMP.seq, WP.note[i]);
         if (b) m[n++] = b;
     }
     if (!n) return;
-    float w = 0, h = 0;
-    cs_text(&CAMP.seq, NULL, m, n, 0, 0, WARP_NOTE_SCALE, NULL, &w, &h);
+    float sc = WARP_NOTE_SCALE, w = 0, h = 0;
+    cs_text(&CAMP.seq, NULL, m, n, 0, 0, sc, NULL, &w, &h);
+    if (w > 480.0f) {  // (neon s304-5: keep long hints inside even a 4:3 512 px frame; short notes stay untouched)
+        sc = WARP_NOTE_SCALE * (480.0f / w);
+        cs_text(&CAMP.seq, NULL, m, n, 0, 0, sc, NULL, &w, &h);
+    }
     float x0 = g_warp_nx < 0 ? 256.0f - w * 0.5f : (float)g_warp_nx, y0 = (float)g_warp_ny;
     SoraHudQuad *b = &WP.q[0];
     memset(b, 0, sizeof *b);
@@ -427,7 +431,7 @@ static void warp_note_compose(float alpha) {
     b->tex = 2;
     CsOut o = {WP.q, 1, WARP_NOTE_NQ};
     const float tc[4] = {1, 1, 1, alpha};  // (white, as KH2's information line; GUESS on the exact look)
-    cs_text(&CAMP.seq, &o, m, n, x0, y0, WARP_NOTE_SCALE, tc, NULL, NULL);
+    cs_text(&CAMP.seq, &o, m, n, x0, y0, sc, tc, NULL, NULL);
     WP.nq = o.n;
 }
 static void warp_note_show(const char *who, uint64_t now) {
@@ -436,6 +440,17 @@ static void warp_note_show(const char *who, uint64_t now) {
     if (!CAMP.tried) camp_load();
     LOG("[warp] note: \"%s\"%s\n", WP.note, CAMP.ok ? "" : " (no font: log only)");
 }
+// (s292 mpcore) a net notice on the same line (sora_net_udp.h: no room key / wrong room key / another release), up to 47
+// characters; set as g_nudp_hud by warp_tick. The note's own fade (WN_SHOW_MS) applies.
+static void net_hud_say(const char *txt) {
+    snprintf(WP.note, sizeof WP.note, "%s", txt ? txt : "");
+    WP.note_t0 = GetTickCount64();
+    if (!WP.note_t0) WP.note_t0 = 1;
+    if (!CAMP.tried) camp_load();
+    LOG("[net] note: \"%s\"%s\n", WP.note, CAMP.ok ? "" : " (no font: log only)");
+}
+// (s292 udpfollow) the note line still shows a note (sora_net_roomnote.h: a "joined / left the room" note waits for it)
+static bool net_note_busy(void) { return wn_alpha(GetTickCount64(), WP.note_t0) > 0; }
 static void warp_on_note(int k) {
     warp_note_show(k >= 0 && k < NET_MAX_PEERS ? NET.slot[k].p.name : "", GetTickCount64());
 }
@@ -527,6 +542,8 @@ static void warp_tick(uint64_t now) {
     if (!WP.hooked) {
         WP.hooked = true;
         NETW.hk.spot_fill = warp_spot_fill, NETW.hk.on_spot = warp_on_spot, NETW.hk.on_note = warp_on_note;
+        g_nudp_hud = net_hud_say;  // (s292 mpcore: the UDP path's notices)
+        g_net_note_busy = net_note_busy;  // (s292 udpfollow: the room notes wait while a note shows)
     }
     if (!g_on) return;  // (Sora mode off: the body does not run the load latch; no live lines either)
     if (!WP.env_checked) WP.env_checked = true, warp_env_resume(now);

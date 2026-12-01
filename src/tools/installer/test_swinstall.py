@@ -173,7 +173,8 @@ def t_work_tag(d):
 def t_gameside(d):
     """(s223) 0.1.4's Multiplayer launcher + shortcut go (a .txt copy kept), data/GAME_ID only for an id our exe carries"""
     gs = installer.gameside
-    assert gs.SW_WANT == swsetup.SW_WANT and [s[0] for s in gs.SHORTCUTS] == ["Legend of Kairi.lnk"]
+    # (s292 mp1b) the Multiplayer shortcut is back (remove_old_multiplayer is kept, no longer called by install_game_side)
+    assert gs.SW_WANT == swsetup.SW_WANT and [s[0] for s in gs.SHORTCUTS] == ["Legend of Kairi.lnk", "Legend of Kairi Multiplayer.lnk"]
     root = os.path.join(d, "root")
     os.makedirs(root)
     open(os.path.join(root, gs.MULTI), "w").write('set "PEERS=100.1.2.3:7790"\n')

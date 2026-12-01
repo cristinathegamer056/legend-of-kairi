@@ -177,7 +177,7 @@ static void net_react_pump(uint64_t now) {
         int len = net_pack_react(NET.me, ++NETR.seq, NETR.tx.q + off, k, b, (int)sizeof b);
         if (len <= 0) { NET.st.err++; continue; }
         NETR.st.tx_lost += (uint32_t)net_edout_push(NETR.out, &NETR.nout, b, len, now);
-        if (NET.melty && NETR.nout) NETR.out[NETR.nout - 1].rep = 1;  // (a Melty room event is reliable: sent once, no repeats)
+        if (net_rel_path() && NETR.nout) NETR.out[NETR.nout - 1].rep = 1;  // (s292: or the UDP reliable layer)  // (a Melty room event is reliable: sent once, no repeats)
         NETR.st.tx_pkt++;
     }
     NETR.st.tx_lost += NETR.tx.lost, NETR.tx.lost = 0;

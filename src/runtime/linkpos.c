@@ -1180,6 +1180,8 @@ static void sw_api_init(void);   // (s175 idea 1: runtime/linkpos_api_block.inc,
 static void *sw_tap_get(int tap);
 static void esync_init(void);   // (s168 esync: the exe side of "enemies act the same on every game", linkpos_esync_block.inc)
 static void esync_frame(void);
+static void fk_init(void);       // (s293 farkill, linkpos_farkill_block.inc: SAVAGEWIND_LINK_FARKILL=1)
+static void farkill_frame(void);
 
 void linkpos_init(void) {  // (main.c, after dispatch_init: before any guest code runs, so no dispatch cache holds it)
     // (S61 port) the game version's row of sora_sites.h; none (another version) or SAVAGEWIND_SORA_HOOKS=0 (the
@@ -1207,6 +1209,7 @@ void linkpos_init(void) {  // (main.c, after dispatch_init: before any guest cod
     redir_init();  // (s56 party combat slice 2: enemies sent at Donald / Goofy)
     sw_api_init();  // (s175: the hook stubs; before any guest code)
     esync_init();  // (s168 enemy sync, SAVAGEWIND_LINK_ESYNC=1; after redir_init: it uses the AI tree defines)
+    fk_init();  // (s293 farkill, SAVAGEWIND_LINK_FARKILL=1; after dmg_init + esync_init: it reads their switches)
     if (getenv("SAVAGEWIND_LINK_NO_VEL")) return;
     g_no_step = getenv("SAVAGEWIND_LINK_NO_STEP") != NULL;
     g_test_input = getenv("SAVAGEWIND_LINK_VEL_INPUT") != NULL;
@@ -2356,6 +2359,11 @@ static uint32_t actor_hid(uint64_t a) {
 static int g_edmg_on, g_edmg_log;  // SAVAGEWIND_LINK_EDMG / _LOG (read in dmg_init, before guest code runs)
 static int g_esync_on, g_esync_log;  // SAVAGEWIND_LINK_ESYNC / _LOG (esync_init; it needs the placed enemies' HashId too)
 #include "linkpos_edmg.h"  // (s166 E2: pending map / echo guard / f54 table, pure C, host-tested)
+#include "linkpos_farkill.h"  // (s293 farkill: the far-owner kill's watch table + rule, pure C; glue linkpos_farkill_block.inc)
+#include "sora_wake_guard.h"  // (s293: farkill calls only into an awake actor)
+static FkTab g_fk;   // (s293 farkill: written by farkill_frame, noted by the addDamage / RootAi::calc hooks only while g_fk.n)
+static int g_fk_on;  // SAVAGEWIND_LINK_FARKILL (fk_init; default 1 (ON); =0 = no watch, no note, no call)
+static volatile int g_fk_pupf;  // (s300 puppet kill: set only by linkpos_farkill_ask2 every tick; the old ask sets 0, so an old DLL = off)
 static EdmgEchoTab g_edmg_echo;  // (all of these under g_enemy_lock)
 static EdmgPendTab g_edmg_pend;
 static EdmgArgTab g_edmg_argt;
@@ -2479,27 +2487,34 @@ static GuestFn g_dmg_add;
 // rn / rkill: damage that came from ANOTHER PLAYER'S game (shared enemy HP, linkpos_edmg_apply); rn is added to n at the
 // ride (edmg_remote_amount, with the enemy's life of that moment) and noted in the echo guard. rframe = when it was queued.
 // rhid = that enemy's HashId (s167 review SF-1: an expired ride goes back to pending even after the row left g_enemy).
-static struct { uint64_t actor; int n, f54, f40; int rn, rkill; uint64_t rframe; uint32_t rhid; } g_dmg_q[DMG_QUEUE];
+static EdmgQEnt g_dmg_q[DMG_QUEUE];
 static int g_ndmg_q;
 
 void linkpos_damage_enemy_ex(uint64_t actor, int n, int f54, int f40) {
+    if (!actor || n <= 0) return;  // (neon #2)
     if (f54 <= 0) f54 = DMG_F54_SMALL;
     AcquireSRWLockExclusive(&g_enemy_lock);
-    int i;
-    for (i = 0; i < g_ndmg_q && g_dmg_q[i].actor != actor; i++) {}
-    if (i == g_ndmg_q && g_ndmg_q < DMG_QUEUE) {  // (s194: a fresh entry starts at EDMG_RIDE_F54_NONE = no real hit yet)
-        memset(&g_dmg_q[g_ndmg_q], 0, sizeof g_dmg_q[0]);
-        g_dmg_q[g_ndmg_q].actor = actor, g_dmg_q[g_ndmg_q].f54 = EDMG_RIDE_F54_NONE, g_ndmg_q++;
-    }
-    if (i < g_ndmg_q) g_dmg_q[i].n += n, edmg_f54_merge(&g_dmg_q[i].f54, &g_dmg_q[i].f40, f54, f40);
+    int ok = edmg_q_add_local(g_dmg_q, &g_ndmg_q, DMG_QUEUE, actor, n, f54, f40, g_vel_frame_id);
     ReleaseSRWLockExclusive(&g_enemy_lock);
-    LOG("[linkpos] damage %d (f54 %#x f40 %d) queued for enemy %llx\n", n, f54, f40, (unsigned long long)actor);
+    if (ok) LOG("[linkpos] damage %d (f54 %#x f40 %d) queued for enemy %llx\n", n, f54, f40, (unsigned long long)actor);
+    else LOG("[linkpos] damage %d (f54 %#x f40 %d) DROPPED for enemy %llx (queue full %d)\n", n, f54, f40, (unsigned long long)actor, DMG_QUEUE);
 }
 void linkpos_damage_enemy(uint64_t actor, int n, int f54) { linkpos_damage_enemy_ex(actor, n, f54, 0); }
+// (s292 edmgsend, read only) Sora's own damage still queued for actor here (0 = none: it rode in an addDamage call, or none was queued).
+// The DLL sends a hit of ours that is still here 300 ms after it was queued (no damage call came) to the room (sora_net_edcarry.h)
+int linkpos_dmg_queued(uint64_t actor) {
+    int n = 0;
+    AcquireSRWLockExclusive(&g_enemy_lock);
+    for (int i = 0; i < g_ndmg_q; i++)
+        if (g_dmg_q[i].actor == actor) { n = g_dmg_q[i].n; break; }
+    ReleaseSRWLockExclusive(&g_enemy_lock);
+    return n;
+}
 
 static void edmg_args_note(uint64_t actor, int32_t damage, int32_t f54, int32_t f40);
 static void dmg_add_common(Cpu *c, GuestFn orig) {
     uint64_t dm = c->x[0], actor = in_guest(dm) ? *(const uint64_t *)(uintptr_t)(dm + DM_ACTOR) : 0;
+    if (g_fk_on && g_fk.n) fk_note_dmg(&g_fk, actor, c->x[1], g_vel_frame_id);  // (s293 farkill: a note only; the calls stay the same)
     wpn_wear_ride(c, actor);  // (s128 wpn) Sora's hits wear Link's weapon
     if (g_ndmg_q && c->x[1] == DMG_SLOT_WEAPON && (int32_t)c->x[2] == 0) {
         int n = 0, f54 = DMG_F54_SMALL, f40 = 0;
@@ -3097,6 +3112,7 @@ static void die_note(Cpu *c, int kind) {
         snprintf(d->name, sizeof d->name, "%s", name);
         g_died_total++, queued = true;
     }
+    edmg_q_drop_actor(g_dmg_q, &g_ndmg_q, a);  // (neon #2: dead actor never leaks a g_dmg_q slot)
     lost = g_died_lost, total = g_died_total;
     ReleaseSRWLockExclusive(&g_enemy_lock);
     redir_drop(a, "died");
@@ -3134,14 +3150,7 @@ static void enemy_frame(void) {  // (game thread, once a frame: drop stale entri
     static int log_on = -1;
     if (log_on < 0) log_on = env_int("SAVAGEWIND_LINK_ENEMY_LOG", 0);
     AcquireSRWLockExclusive(&g_enemy_lock);
-    for (int i = 0; i < g_ndmg_q;)  // (s166 E2: a remote hit whose enemy never got its addDamage call goes back to the pending map)
-        if ((g_dmg_q[i].rn > 0 || g_dmg_q[i].rkill) && g_vel_frame_id - g_dmg_q[i].rframe > EDMG_RIDE_TTL) {
-            uint32_t h = g_dmg_q[i].rhid;  // (s167 SF-1: kept in the queue entry, the row may be gone already)
-            if (h) edmg_pend_add(&g_edmg_pend, h, g_dmg_q[i].rn, edmg_ride_f54(g_dmg_q[i].f54), g_dmg_q[i].f40, g_dmg_q[i].rkill, g_dmg_q[i].rframe);
-            g_edmg_st.ride_expired++;
-            if (g_dmg_q[i].n > 0) g_dmg_q[i].rn = 0, g_dmg_q[i].rkill = 0, i++;  // (a local hit of Sora's stays)
-            else g_dmg_q[i] = g_dmg_q[--g_ndmg_q];
-        } else i++;
+    g_edmg_st.ride_expired += (uint32_t)edmg_q_expire(g_dmg_q, &g_ndmg_q, &g_edmg_pend, g_vel_frame_id);  // (s166 E2 + neon #2: expire remote rides -> pend and stale local hits)
     if (g_edmg_pend.n && g_vel_frame_id % 600 == 0) edmg_pend_expire(&g_edmg_pend, g_vel_frame_id);
     for (int i = 0; i < g_nenemy;)
         if (g_vel_frame_id - g_enemy[i].seen > ENEMY_STALE) g_enemy[i] = g_enemy[--g_nenemy];
@@ -5946,6 +5955,7 @@ static void redir_init(void) {  // (startup, after die_init: before any guest co
 }
 
 #include "linkpos_esync_block.inc"  // (s168 esync: the six linkpos_esync_* exports, the RootAi / sensor hooks)
+#include "linkpos_farkill_block.inc"  // (s293 farkill: linkpos_farkill_ask / _stats, fk_init, farkill_frame)
 
 // Link's actor matrix (mMtx +0x398, Matrix34f: rotation rows, translation at +0xc / +0x1c / +0x2c = his feet).
 bool linkpos_link_mtx(float m[12]) {
@@ -6006,6 +6016,7 @@ void linkpos_frame(void) {
     yaw_frame();  // (s87c link face)
     redir_frame();  // (s56: the redirect table's upkeep + its test; reads AI leaf names, hence inside)
     esync_frame();  // (s168: brain-off table, puppet sensors, name table; guest calls, hence inside)
+    farkill_frame();  // (s293: a queued remote kill on an enemy with no damage call while its AI runs; guest calls; off = returns at once)
     g_in_frame = false;
     hide_frame();
     enemy_frame();

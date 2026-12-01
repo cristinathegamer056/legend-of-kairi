@@ -7,6 +7,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import update  # version_tuple, NAME, _read_json
 import sigcheck  # (s186) Ed25519 via the kit python's own OpenSSL
+import pkgkind  # (s293 twopkg) single player / multiplayer: each install takes only the download of its own kind
 
 API = "https://api.github.com/repos/tvllerr/legend-of-kairi/releases"
 DL = ".kairi-download"
@@ -121,8 +122,10 @@ def http_open(url, accept=None):
         raise Fail("Could not reach GitHub. Check your internet connection and try again. (%s)" % getattr(e, "reason", e))
 
 
-def find_newest(api):
-    """-> (tag, version_string, asset) of the newest usable release, or None; refusals are printed"""
+def find_newest(api, multi=False):
+    """-> (tag, version_string, asset) of the newest usable release, or None; refusals are printed.
+    (s293 twopkg) multi = the install is the multiplayer download: only Legend-of-Kairi-<v>-multiplayer.zip is taken, else only
+    Legend-of-Kairi-<v>.zip (the single-player one, the name every release before 0.3.0 had)"""
     with http_open(api, "application/vnd.github+json") as r:
         try:
             raw = r.read(MAX_API + 1)
@@ -137,7 +140,7 @@ def find_newest(api):
             continue
         tag = str(rel.get("tag_name") or "")
         ver = tag[1:] if tag[:1] in ("v", "V") else tag
-        asset = next((a for a in rel.get("assets") or [] if str(a.get("name", "")) == "Legend-of-Kairi-%s.zip" % ver), None)
+        asset = next((a for a in rel.get("assets") or [] if str(a.get("name", "")) == pkgkind.win_asset(ver, multi)), None)
         if not asset or not VER_RE.fullmatch(ver):
             continue
         if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", str(asset.get("digest") or "")):
@@ -290,23 +293,24 @@ def run(a):
     if m.get("release") != update.NAME:
         raise Fail("%s is not a Legend of Kairi install folder (no valid manifest.json)." % root)
     cur = str(m.get("version", "0"))
+    multi = pkgkind.is_multi(m)      # (s293 twopkg) the kind of THIS install: its updates are of the same kind
     if not (os.path.isdir(os.path.join(root, "data")) and os.path.isdir(os.path.join(root, "work"))):
         raise Fail("This Legend of Kairi was never installed. Run Install Legend of Kairi first.")
     if not a.check:
         cleanup_old(root)
-    best = find_newest(a.api)
+    best = find_newest(a.api, multi)
     if best is None:
-        raise Fail("Could not find any downloadable release on GitHub.")
+        raise Fail("Could not find any downloadable %srelease on GitHub." % ("multiplayer " if multi else ""))
     tag, ver, asset, sig = best
     newer = update.version_tuple(ver) > update.version_tuple(cur)
     unfinished = os.path.isfile(update.journal_path(root))    # an earlier update stopped part way: get it again + finish it
     if unfinished and not newer and not a.check:
         print("An earlier update of this folder did not finish. Getting %s again to finish it." % ver)
     if not newer and not a.force and not (unfinished and not a.check):
-        print("Legend of Kairi %s is up to date (newest on GitHub: %s)." % (cur, ver))
+        print("Legend of Kairi %s (%s) is up to date (newest on GitHub: %s)." % (cur, pkgkind.label(multi), ver))
         return 2
     size = int(asset["size"])
-    print("Legend of Kairi %s is available (you have %s), download size %d MB." % (ver, cur, size >> 20))
+    print("Legend of Kairi %s (%s) is available (you have %s), download size %d MB." % (ver, pkgkind.label(multi), cur, size >> 20))
     if a.check:
         return 0
     if not a.yes:
@@ -345,6 +349,10 @@ def run(a):
     if nm.get("release") != update.NAME or nm.get("version") != ver or any(not os.path.isfile(os.path.join(new, p)) for p in need):
         shutil.rmtree(out, ignore_errors=True)
         raise Fail("The downloaded release looks incomplete or is not the version GitHub announced. Nothing was changed.")
+    if pkgkind.is_multi(nm) != multi:     # (s293 twopkg) a zip of the other kind under this kind's name: never installed
+        shutil.rmtree(out, ignore_errors=True)
+        raise Fail("The download is the %s one, but this install is %s. Nothing was changed." % (
+            pkgkind.label(pkgkind.is_multi(nm)), pkgkind.label(multi)))
     _rm(zpath)
     if a.no_launch:
         print(new)

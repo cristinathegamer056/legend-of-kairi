@@ -190,6 +190,39 @@ static void test_ride_f54(void) {
     CHECK(u.f54 == 3 && u.f40 == 2);
 }
 
+static void test_dmg_queue_leak_2(void) {
+    EdmgQEnt q[16];
+    int nq = 0;
+    memset(&T, 0, sizeof T);
+    // Guard: actor == 0 or n <= 0 rejected without consuming a slot
+    CHECK(!edmg_q_add_local(q, &nq, 16, 0, 10, 15, 0, 100) && nq == 0);
+    CHECK(!edmg_q_add_local(q, &nq, 16, 0x7100001000ull, 0, 15, 0, 100) && nq == 0);
+    CHECK(!edmg_q_add_local(q, &nq, 16, 0x7100001000ull, -5, 15, 0, 100) && nq == 0);
+    // Fill all 16 slots with local hits at frame 100
+    for (int i = 0; i < 16; i++)
+        CHECK(edmg_q_add_local(q, &nq, 16, 0x7100001000ull + (uint64_t)i * 0x100, 12, 15, 0, 100));
+    CHECK(nq == 16);
+    CHECK(!edmg_q_add_local(q, &nq, 16, 0x7100009000ull, 12, 15, 0, 100));  // full
+    // die_note drops an actor immediately
+    CHECK(edmg_q_drop_actor(q, &nq, 0x7100001000ull) == 1 && nq == 15);
+    // At exact EDMG_LOCAL_TTL (100 + 240 = 340): entries stay
+    CHECK(edmg_q_expire(q, &nq, &T, 100 + EDMG_LOCAL_TTL) == 0 && nq == 15);
+    // Past EDMG_LOCAL_TTL (100 + 241 = 341): all 15 leaked local entries expire -> nq == 0
+    CHECK(edmg_q_expire(q, &nq, &T, 100 + EDMG_LOCAL_TTL + 1) == 0 && nq == 0);
+    // Combined local + remote entry: remote expires at > 120 into pend while local stays until > 240
+    CHECK(edmg_q_add_local(q, &nq, 16, 0x7100002000ull, 8, 15, 0, 500) && nq == 1);
+    q[0].rn = 20, q[0].rkill = 1, q[0].rframe = 500, q[0].rhid = 0xCAFEBABEu;
+    CHECK(edmg_q_expire(q, &nq, &T, 500 + EDMG_RIDE_TTL + 1) == 1 && nq == 1 && q[0].rn == 0 && q[0].n == 8);
+    EdmgPend po;
+    CHECK(edmg_pend_take(&T, 0xCAFEBABEu, 500 + EDMG_RIDE_TTL + 1, &po) && po.dmg == 20 && po.kill == 1);
+    CHECK(edmg_q_expire(q, &nq, &T, 500 + EDMG_LOCAL_TTL + 1) == 0 && nq == 0);
+    // (s305 review305 F1) a later hit restarts the TTL: hit at 100, 2nd at 340, expire at 341 keeps both (was: both dropped)
+    CHECK(edmg_q_add_local(q, &nq, 16, 0x7100003000ull, 5, 15, 0, 100) && nq == 1);
+    CHECK(edmg_q_add_local(q, &nq, 16, 0x7100003000ull, 7, 15, 0, 340) && nq == 1 && q[0].n == 12);
+    CHECK(edmg_q_expire(q, &nq, &T, 341) == 0 && nq == 1 && q[0].n == 12);
+    CHECK(edmg_q_expire(q, &nq, &T, 340 + EDMG_LOCAL_TTL + 1) == 0 && nq == 0);
+}
+
 int main(void) {
     test_ride_f54();
     test_pending_basic();
@@ -200,6 +233,7 @@ int main(void) {
     test_echo();
     test_echo_flow();
     test_args();
+    test_dmg_queue_leak_2();
     printf("%d checks, %d failed\n", runs, fails);
     return fails != 0;
 }

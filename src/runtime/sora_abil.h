@@ -16,9 +16,10 @@ static const AbDef AB_TAB[] = {
     {82, 2, 2}, {137, 4, 2}, {271, 2, 2}, {267, 5, 2}, {273, 3, 2}, {262, 2, 2}, {263, 2, 2}, {559, 2, 2}, {264, 2, 2},
     {562, 2, 2}, {265, 3, 2}, {266, 3, 2}, {269, 2, 2}, {560, 2, 2}, {270, 2, 2}, {272, 3, 2}, {561, 3, 2}, {268, 4, 2},
     {198, 5, 1}, {568, 1, 2}, {387, 1, 2}, {388, 1, 2}, {138, 2, 0}, {158, 2, 0}, {539, 4, 0},
-    // ---- (s110 chestfirst) APPENDED: Dodge Roll = KH2 growth 564 (LV1 of the Limit growth row, sora_limit_lv.h; growth = 0 AP, kind 3).
+    // ---- (s110 chestfirst) APPENDED: Dodge Roll = KH2 growth 564 (LV1 of the Limit growth row, sora_limit_lv.h; kind 3).
+    // (s293 user: match KH2) AP 3 = its 03system item record (stat 0x0303: kind 3 Growth, AP 3; recon/s293/S293_HELPER_SMALL.md); was 0.
     // Base Sora's roll had no gate before; now the 1st chest teaches it (user s109d), the 2nd one Guard.
-    {564, 0, 3},
+    {564, 3, 3},
 };
 #define AB_N_OLD 25  // the pre-s91 list (live "set abilfix 0" = only these)
 typedef uint64_t abm_t;  // (s91) equipped / seen masks: bit i = AB_TAB[i] (50 rows > 32 bits)

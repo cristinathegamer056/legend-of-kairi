@@ -23,6 +23,10 @@ static bool mark_shot(const char *dir, const char *name, char *out, int n) {
     snprintf(out, n, "%s/play/%s/%s.png", sora_root(), dir, name);
     if (!req) return false;
     char d[600];
+    // (s293) <root>/play first: a release install (SORA_ROOT = the install folder, mkzip ships no play/) has none, and
+    // CreateDirectoryA / mkdir make only the last level -> "[vk] saving <install>/play/marks/mark_*.png failed" (0.2.3 + 0.2.4)
+    snprintf(d, sizeof d, "%s/play", sora_root());
+    CreateDirectoryA(d, NULL);
     snprintf(d, sizeof d, "%s/play/%s", sora_root(), dir);
     CreateDirectoryA(d, NULL);
     req(out);
@@ -38,7 +42,7 @@ static void mark_poll(void) {
     g_mark_n++;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    char name[48], path[160];
+    char name[48], path[600];  // (s293: was 160; a long install path could cut the name off)
     snprintf(name, sizeof name, "mark_%02d%02d%02d_%d", t.wHour, t.wMinute, t.wSecond, g_mark_n);
     bool shot = mark_shot("marks", name, path, sizeof path);
     float p[3] = {0, 0, 0};
@@ -53,7 +57,7 @@ static void mark_poll(void) {
 }
 
 static void mark_live_shot(const char *name) {
-    char clean[48], path[160];
+    char clean[48], path[600];
     int k = 0;
     for (const char *c = name; *c && k < 47; c++) clean[k++] = (isalnum((unsigned char)*c) || *c == '-' || *c == '_') ? *c : '_';
     clean[k] = 0;

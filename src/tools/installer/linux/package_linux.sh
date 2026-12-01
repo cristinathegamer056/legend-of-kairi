@@ -10,15 +10,27 @@
 #        the game program from this checkout's build/linux/x86_64/game (made by the swr-build container), as in s278
 #   bash tools/installer/linux/package_linux.sh <version> <out dir> --kit <linux kit> --bin-from <an unpacked Linux package>
 #        the game program of an earlier Linux package byte for byte (every file checked against its manifest.json)
+#   (s293 twopkg) two downloads of one release (tools/installer/pkgkind.py):
+#     (no --mp)  the SINGLE-PLAYER package Legend-of-Kairi-<v>-linux-x86_64.tar.gz: sora_mod.so must be a make NO_UDPNET=1 one
+#                (udpnet_markers kind none; with --sq give it with --so FILE, the checkout's own build is the multiplayer one);
+#                no kairi-mp.sh, README-DECK.md without its multiplayer part, manifest.json without a "multiplayer" key
+#     --mp       the MULTIPLAYER package Legend-of-Kairi-<v>-linux-x86_64-multiplayer.tar.gz: the UDP room .so, kairi-mp.sh,
+#                the whole README-DECK.md, manifest.json "multiplayer": true
+#   --optin KEY  (neon s304-6, repeatable) turn an opt-in sorabuild step ON in THIS package only (e.g. --optin nethorse):
+#                stages targets.txt + manifest.deck.json via tools/sorabuild/optin.py and sets manifest.json data.optin
+#   --so FILE    (with --sq) take sora_mod.so from FILE instead of the checkout's build (same commit: its source_id is checked)
 # Refuses: a dirty tree, a build of another commit, an exe without the stock 0.6.0-alpha.6 game code id, a sora_mod.so with
 # Melty's connector in it, a data manifest that does not list every target, a kit without kit.json, a dev-machine path.
 set -eu -o pipefail
 V=${1:?usage: package_linux.sh <version> <out dir> --kit DIR (--sq DIR | --bin-from DIR)}
 OUT=${2:?out dir}
 shift 2
-KIT=""; SQ=""; BINFROM=""
+KIT=""; SQ=""; BINFROM=""; MP=0; SOFILE=""; OPTINS=()
 while [ $# -gt 0 ]; do
     case "$1" in
+        --mp) MP=1; shift ;;
+        --optin) OPTINS+=("$2"); shift 2 ;;
+        --so) SOFILE=$2; shift 2 ;;
         --kit) KIT=$2; shift 2 ;;
         --sq) SQ=$2; shift 2 ;;
         --bin-from) BINFROM=$2; shift 2 ;;
@@ -27,6 +39,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$KIT" ] && [ -f "$KIT/kit.json" ] && [ -x "$KIT/python/bin/python3" ] || { echo "package_linux: --kit is not a Linux kit" >&2; exit 1; }
 if { [ -n "$SQ" ] && [ -n "$BINFROM" ]; } || [ -z "$SQ$BINFROM" ]; then echo "package_linux: give --sq OR --bin-from" >&2; exit 1; fi
+[ -z "$SOFILE" ] || { [ -n "$SQ" ] && [ -f "$SOFILE" ]; } || { echo "package_linux: --so needs --sq and an existing file" >&2; exit 1; }
 TREE=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)
 GAME_ID=ec4042eb255e81b4      # extracted/swgame.so.id that the stock 0.6.0-alpha.6 AppImage's Set up builds (AVX2 CPUs)
 C=$(git -C "$TREE" rev-parse --short=7 HEAD)
@@ -38,7 +51,8 @@ STALE=$("$KIT/python/bin/python3" -E -B -c 'import sys, json; sys.path.insert(0,
 DM=$TREE/tools/sorabuild/manifest.deck.json
 [ -f "$DM" ] || { echo "package_linux: no $DM" >&2; exit 1; }
 
-N=Legend-of-Kairi-$V-linux-x86_64
+# (s293 twopkg) the names = tools/installer/pkgkind.py linux_asset (config_drift.py checks the two agree)
+if [ $MP = 1 ]; then N=Legend-of-Kairi-$V-linux-x86_64-multiplayer; WANT=udp; else N=Legend-of-Kairi-$V-linux-x86_64; WANT=none; fi
 P=$OUT/$N
 rm -rf "$P"; mkdir -p "$P"
 if [ -n "$SQ" ]; then
@@ -52,6 +66,13 @@ if [ -n "$SQ" ]; then
     grep -aq "0.6.0-alpha.6" "$SQ/usr/bin/savagewind" || { echo "package_linux: $SQ is not 0.6.0-alpha.6" >&2; exit 1; }
     mkdir -p "$P/bin/deps/lib"
     cp "$G/savagewind" "$G/sora_mod.so" "$P/bin/"
+    if [ -n "$SOFILE" ]; then    # (s293 twopkg) the single-player .so of the same commit (make B=<dir> NO_UDPNET=1 <dir>/sora_mod.so)
+        SD=$(dirname "$SOFILE")
+        case "$(cat "$SD/source_id" 2>/dev/null)" in "commit $C, tree "*) ;; *) echo "package_linux: $SD/source_id is '$(cat "$SD/source_id" 2>/dev/null)', not commit $C" >&2; exit 1 ;; esac
+        case "$(cat "$SD/source_id")" in *modified*) echo "package_linux: --so is a build of a modified tree" >&2; exit 1 ;; esac
+        python3 -I -B "$TREE/tools/installer/meltycheck.py" "$SOFILE"
+        cp "$SOFILE" "$P/bin/sora_mod.so"
+    fi
     for l in libSDL3.so.0 libavcodec.so.63 libavformat.so.63 libavutil.so.61 libswscale.so.10 libshaderc_shared.so.1; do
         cp -L "$D/$l" "$P/bin/deps/lib/$l"
     done
@@ -86,6 +107,9 @@ EOF
     cp -a "$BINFROM/bin" "$P/bin"
     python3 -I -B "$TREE/tools/installer/meltycheck.py" "$P/bin/sora_mod.so"
 fi
+# (s293 twopkg) the .so fits the download: single player = no UDP net (no socket symbol, no room strings), multiplayer = the room
+python3 -I -B "$TREE/tools/installer/udpnet_markers.py" --want $WANT "$P/bin/sora_mod.so" || {
+    echo "package_linux: bin/sora_mod.so is not the $([ $MP = 1 ] && echo multiplayer || echo single-player) one: nothing was packed" >&2; rm -rf "$P"; exit 1; }
 # the build kit (no wine/: its wine.sh names the kit maker's Proton, and its prefix is that machine's)
 mkdir -p "$P/kit"
 for e in "$KIT"/*; do
@@ -113,19 +137,47 @@ for rel in files:
 print("package_linux: tools/sorabuild: %d files (%d skipped)" % (n, len(files) - n))
 EOF
 L=$TREE/tools/installer/linux
-cp "$L/install.sh" "$L/update.sh" "$L/kairi.sh" "$L/README-DECK.md" "$P/"
+cp "$L/install.sh" "$L/update.sh" "$L/kairi.sh" "$P/"
+# (s293 twopkg) the multiplayer launcher + the multiplayer part of README-DECK.md (between its two marker lines) only in --mp
+[ $MP = 1 ] && cp "$L/kairi-mp.sh" "$P/"
+python3 -I -B - "$L/README-DECK.md" "$P/README-DECK.md" $MP <<'EOF'
+import sys
+src, dst, mp = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+out, skip, n = [], None, 0
+for ln in open(src, encoding="utf-8").read().splitlines():
+    t = ln.strip()
+    if t in ("<!-- multiplayer -->", "<!-- single player -->"):
+        skip, n = (t == "<!-- multiplayer -->") != mp, n + 1
+        continue
+    if t in ("<!-- /multiplayer -->", "<!-- /single player -->"):
+        skip = None
+        continue
+    if not skip:
+        out.append(ln)
+if n < 2 or skip is not None:
+    raise SystemExit("package_linux: README-DECK.md has no / unclosed <!-- multiplayer --> + <!-- single player --> parts")
+open(dst, "w", encoding="utf-8", newline=chr(10)).write(chr(10).join(out) + chr(10))
+EOF
 cp -r "$L/LICENSES" "$P/LICENSES"
-cp "$DM" "$P/data-manifest.json"
+if [ ${#OPTINS[@]} -gt 0 ]; then
+    # (neon s304-6) stage opt-in targets + Deck manifest entries into the package copy only (repo files untouched)
+    python3 -I -B "$TREE/tools/sorabuild/optin.py" stage "${OPTINS[@]}" --tools "$P/tools/sorabuild" --manifest manifest.deck.json
+    cp "$P/tools/sorabuild/manifest.deck.json" "$P/data-manifest.json"
+else
+    cp "$DM" "$P/data-manifest.json"
+fi
 echo "$V" > "$P/VERSION"
 chmod 755 "$P/install.sh" "$P/update.sh" "$P/kairi.sh" "$P/bin/savagewind"
+[ $MP = 1 ] && chmod 755 "$P/kairi-mp.sh"
 chmod 644 "$P/bin/sora_mod.so"
-python3 -I -B - "$P" "$V" "$C" "$GAME_ID" "$TREE" "$SRCC" <<'EOF'
+python3 -I -B - "$P" "$V" "$C" "$GAME_ID" "$TREE" "$SRCC" $MP ${OPTINS[@]+"${OPTINS[@]}"} <<'EOF'
 import hashlib, json, os, sys, time
-p, v, c, gid, tree, srcc = sys.argv[1:7]
+p, v, c, gid, tree, srcc, mp = sys.argv[1:8]
+optins = list(dict.fromkeys(sys.argv[8:]))
 def sha(f):
     return hashlib.sha256(open(f, "rb").read()).hexdigest()
 dm = json.load(open(os.path.join(p, "data-manifest.json"), encoding="utf-8"))
-tg = [l.split("#", 1)[0].split() for l in open(os.path.join(tree, "tools/sorabuild/targets.txt"), encoding="utf-8")]
+tg = [l.split("#", 1)[0].split() for l in open(os.path.join(p, "tools/sorabuild/targets.txt"), encoding="utf-8")]
 tg = {t[0] for t in tg if t}
 miss, extra = sorted(tg - set(dm["files"])), sorted(set(dm["files"]) - tg)
 if miss or extra:
@@ -143,6 +195,10 @@ m = {"release": "Legend of Kairi", "version": v, "track": "github-linux", "platf
               "manifest_sha256": sha(os.path.join(p, "data-manifest.json")), "built_by": "install.sh (Steam Deck manifest)"},
      "kit": {"kit_json_sha256": sha(os.path.join(p, "kit", "kit.json"))},
      "bin": b}
+if optins:   # (neon s304-6) install.sh sets these config keys true (no key without --optin: byte-identical old layout)
+    m["data"]["optin"] = optins
+if mp == "1":   # (s293 twopkg) no key = single player (pkgkind.is_multi), as every Linux package before 0.3.0
+    m["multiplayer"] = True
 json.dump(m, open(os.path.join(p, "manifest.json"), "w", encoding="utf-8"), indent=1)
 print("package_linux: manifest: %d bin files, data %d files, build id %s, %s" % (len(b), len(dm["files"]), dm["build_id"], m["source_commit"]))
 EOF

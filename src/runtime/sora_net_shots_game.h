@@ -58,7 +58,7 @@ static struct {
     // drawing
     NsgModel m[NSG_POOL];
     int nm, total;
-    bool tried, pool_full_said;
+    bool tried, pool_full_said, nomodel_said;
     int slow;  // (1 = walks slower than NSG_SLOW_US on average, 2 = slower than NSG_SLOWER_US)
     float walk_avg;
     uint64_t trace_full_at;
@@ -67,7 +67,7 @@ static struct {
     void (*shadow)(int, float, float);
     int thr[NET_MAX_PEERS];  // netgear's draw actor showing slot k's thrown weapon now (0 = none)
     int fx_boom, se_boom;    // (-2 = not looked up)
-    struct { uint32_t walks, walked_max, walk_us_max, taken, booms_played, drawn, nomodel; double walk_us; } st;
+    struct { uint32_t walks, walked_max, walk_us_max, taken, booms_played, booms_over, drawn, nomodel; double walk_us; } st;
 } NSG = {.fx_boom = -2, .se_boom = -2};
 
 static void nsg_diag(void);
@@ -365,6 +365,23 @@ static int netshots_local_flying(uint64_t actor) {
 
 // ---- drawing: a shot model (data/gear/<name>.bin), one draw actor per (name, instance) ----
 static bool nsg_weapon_name(const char *n) { return !strncmp(n, "Weapon_", 7); }
+// (s292 mpsec) a Windows device name (CON PRN AUX NUL COM0-9 LPT0-9, any case): "<dir>/NUL.bin" is a device on Windows 10
+// (s292 Linux fix: _stricmp / _strnicmp are MSVC-only; plain ASCII case-insensitive prefix compare, len 0 = whole string)
+static bool nsg_ieq(const char *a, const char *b, int len) {
+    for (int i = 0; len == 0 || i < len; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y) return false;
+        if (!x) return true;
+    }
+    return true;
+}
+static bool nsg_dev_name(const char *n) {
+    static const char *D[] = {"CON", "PRN", "AUX", "NUL"};
+    for (int i = 0; i < 4; i++) if (nsg_ieq(n, D[i], 0)) return true;
+    return (nsg_ieq(n, "COM", 3) || nsg_ieq(n, "LPT", 3)) && n[3] >= '0' && n[3] <= '9' && !n[4];
+}
 static NsgModel *nsg_model(const char *name, int inst, int owner, uint64_t now) {
     if (!NSG.tried) NSG.tried = true, NSG.shadow = (void (*)(int, float, float))(void *)GetProcAddress(GetModuleHandleA(NULL), "sora_draw_actor_shadow");
     NsgModel *e = NULL;
@@ -373,6 +390,17 @@ static NsgModel *nsg_model(const char *name, int inst, int owner, uint64_t now) 
     // (the exe tells actors apart by path: "/./" dots, at most 6; a weapon's start past netgear's slot copies 1..NET_MAX_PEERS)
     int dots = nsg_weapon_name(name) ? NET_MAX_PEERS + 1 + inst : inst;
     if (!e) {
+        // (s292 mpsec) a name the install has no model for (or a Windows device name: CON, NUL, COM1 ...) never takes one of
+        // the session's NSG_POOL places: a friend's made-up names could fill the pool and no real shot would draw again
+        if (nsg_dev_name(name)) return NULL;
+        {
+            char tp[300];
+            snprintf(tp, sizeof tp, "%s%s.bin", sora_path(NGD_DIR), name);
+            if (GetFileAttributesA(tp) == INVALID_FILE_ATTRIBUTES) {
+                if (!NSG.nomodel_said) NSG.nomodel_said = true, LOG("[net] shots: no model for %s (%s): not drawn (said once)\n", name, tp);
+                return NULL;
+            }
+        }
         if (NSG.nm >= NSG_POOL || dots > 6) {
             if (!NSG.pool_full_said) NSG.pool_full_said = true, LOG("[net] shots: %s #%d not drawn: %d shot models known this session (or no path left for it)\n", name, inst + 1, NSG.nm);
             return NULL;
@@ -420,13 +448,23 @@ static NsgModel *nsg_model(const char *name, int inst, int owner, uint64_t now) 
     return e;
 }
 
-static void nsg_boom(int k, const NetBoom *b, const float shift[2]) {
+static void nsg_boom(int k, const NetBoom *b, const float shift[2], uint64_t now) {
     if (!g_net_shots_boom) return;
+    NetPeerSlot *sl = &NET.slot[k];
+    // (s299, review 4 L2) a boom is one of his fresh events: it takes from the same budget (fx + sound), past it = dropped
+    if (!net_ev_budget_take(&sl->evb, now)) { sl->st.ev_over++, NSG.st.booms_over++; return; }
     if (NSG.fx_boom == -2) NSG.fx_boom = sora_fx_id("fire_hit_last"), NSG.se_boom = sora_sfx_id("fire_hit");
     float p[3] = {b->pos[0] + shift[0], b->pos[1], b->pos[2] + shift[1]};
     if (NSG.fx_boom >= 0) {
         net_rfx_room();  // (his copies hold at most NET_RFX_MAX fx slots, as his other fx)
-        sora_fx_spawn(NSG.fx_boom, p, 0, 0.01f * g_k * (float)g_net_shots_boom / 100.0f);
+        int h = sora_fx_spawn(NSG.fx_boom, p, 0, 0.01f * g_k * (float)g_net_shots_boom / 100.0f);
+        if (h >= 0 && h < 32) {  // (s299 L2: tracked, so the cap counts it and his leave kills it)
+            NetRemoteFx *r = &sl->bfx[sl->bfx_next];
+            sl->bfx_next = (sl->bfx_next + 1) % NET_BFX_N;
+            net_rfx_free(r);
+            memset(r, 0, sizeof *r);
+            r->h1 = h + 1, r->gen = g_fx_gen[h], r->born = ++NET.rfx_born;
+        }
     }
     if (NSG.se_boom >= 0 && AV.sfx_at) AV.sfx_at(NSG.se_boom, 1.0f, p);  // (the exe's own: not sent back out)
     NSG.st.booms_played++;
@@ -465,7 +503,7 @@ static void nsg_draw(uint64_t now) {
             net_shots_reap(k, now, at);  // (s290: nsp_reap; with netshotsstuck also the cap)
             NetBoom b;
             while (nsp_boom_due(P, at, &b))
-                if (AVS[k].shown) nsg_boom(k, &b, sh);  // (his Sora not drawn here: on another map / far: no boom either)
+                if (AVS[k].shown) nsg_boom(k, &b, sh, now);  // (his Sora not drawn here: on another map / far: no boom either)
         }
         if (!AVS[k].shown) continue;
         for (int i = 0; shots && i < NST_TRACKS; i++) {
@@ -538,8 +576,8 @@ static void nsg_diag(void) {
     if (g_net_shots_stuck)  // (s290)
         LOG("[net] shots (ours, netshotsstuck %d s): on another proc unit %u, lost %u (found again by the walk %u), lay still until the game removed them %u, "
             "still past the cap %u\n", g_net_shots_stuck, L->st.rewatched, L->st.lost, L->st.found, L->st.stuck_gone, L->st.capped);
-    LOG("[net] shots (theirs): drawn %u (draw frames), no model %u, booms played %u; %d model(s) loaded (netshotsmax %d), netshotsboom %d%%\n", NSG.st.drawn, NSG.st.nomodel,
-        NSG.st.booms_played, NSG.total, g_net_shots_max, g_net_shots_boom);
+    LOG("[net] shots (theirs): drawn %u (draw frames), no model %u, booms played %u (past his budget %u); %d model(s) loaded (netshotsmax %d), netshotsboom %d%%\n", NSG.st.drawn, NSG.st.nomodel,
+        NSG.st.booms_played, NSG.st.booms_over, NSG.total, g_net_shots_max, g_net_shots_boom);
     for (int i = 0; i < NSG.nm; i++)
         LOG("[net]   %s #%d: %s\n", NSG.m[i].name, NSG.m[i].inst + 1,
             NSG.m[i].id > 0 ? (NSG.m[i].shown ? "shown" : "loaded") : NSG.m[i].id < 0 ? "given up" : "not loaded (missing bake / no free actor: tried again)");

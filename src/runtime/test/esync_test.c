@@ -1444,6 +1444,88 @@ static void test_dead(void) {
     CHECK(step(&c, 3050) == 1 && own(&c, 0xDE6) == 1);
 }
 
+// (s292 eskilled + edmgcarry's on_yield) an enemy that died in the room is never claimed / sent / followed; a yield calls on_yield
+static uint32_t g_yield_hid[16]; static int g_nyield;
+static void fk_yield(uint32_t hid, uint64_t now) { (void)now; if (g_nyield < 16) g_yield_hid[g_nyield] = hid; g_nyield++; }
+static void test_killed(void) {
+    // eskilled OFF (dead_on false): marking does nothing; room s292c x1 as it was: the silent owner's enemy is claimed back (stale)
+    EsCtx c; fake_reset(&c);
+    add_enemy(0xF1, 30, 0, 0);
+    players2(&c, 0, 28);  // (Bob nearest)
+    step(&c, 1000);
+    recv1(&c, 2, sm(0xF1, 30, 0), 1050);
+    step(&c, 1100);
+    CHECK(own(&c, 0xF1) == 2);
+    CHECK(es_mark_dead(&c, 0xF1, 1200) == 0 && es_find(&c, 0xF1)->dead_ms == 0);
+    step(&c, 2100);
+    CHECK(own(&c, 0xF1) == 1 && c.st.stale == 1 && c.st.dead_marks == 0);
+    // eskilled ON: Bob killed it (his EDMG kill), then went silent: we never claim it back, nothing sent, his samples not followed
+    fake_reset(&c);
+    c.dead_on = true;
+    add_enemy(0xF2, 30, 0, 0);
+    players2(&c, 0, 28);
+    step(&c, 1000);
+    recv1(&c, 2, sm(0xF2, 30, 0), 1050);
+    step(&c, 1100);
+    int ap0 = f_apply_n;
+    CHECK(own(&c, 0xF2) == 2 && es_mark_dead(&c, 0xF2, 1150) == 1 && c.st.dead_marks == 1);
+    CHECK(es_mark_dead(&c, 0xF2, 1160) == 0 && c.st.dead_marks == 1);  // (marked once)
+    recv1(&c, 2, sm(0xF2, 35, 0), 1200);  // (a living copy's sample: not followed)
+    CHECK(c.st.dead_rx == 1 && es_find(&c, 0xF2)->pos[0] == 30);
+    int sent = 0;
+    for (uint64_t t = 1250; t <= 20000; t += 50) sent += step(&c, t);
+    CHECK(own(&c, 0xF2) == 2 && c.st.stale == 0 && c.st.claims == 0 && sent == 0 && c.st.dead_claim == 1);
+    CHECK(f_apply_n == ap0 && f_last_brain[f_brain_calls - 1] == 1);  // (no puppet after the death: its own brain runs here)
+    // ... a Sora hit on it: no hit claim
+    c.hit_on = true;
+    CHECK(!es_note_hit(&c, 0xF2, 20010) && own(&c, 0xF2) == 2 && c.st.hit_claims == 0);
+    // ES_DEAD_MS later: an enemy like any other again (an animal's respawn under the same HashId)
+    step(&c, 1150 + ES_DEAD_MS + 50);
+    CHECK(own(&c, 0xF2) == 1 && c.st.stale == 1);
+    // OUR own kill of one we own: no more samples of it
+    fake_reset(&c);
+    c.dead_on = true;
+    add_enemy(0xF3, 1, 0, 0);
+    players2(&c, 0, 40);
+    CHECK(step(&c, 0) == 1 && own(&c, 0xF3) == 1);
+    es_mark_dead(&c, 0xF3, 10);
+    sent = 0;
+    for (uint64_t t = 50; t <= 3000; t += 50) sent += step(&c, t);
+    CHECK(sent == 0 && c.st.dead_tx > 0 && own(&c, 0xF3) == 1);
+    // a new enemy nobody owns yet, dead: nobody elected here
+    fake_reset(&c);
+    c.dead_on = true;
+    add_enemy(0xF4, 1, 0, 0);
+    players2(&c, 0, 40);
+    es_mark_dead(&c, 0xF4, 0);
+    for (uint64_t t = 0; t <= 3000; t += 50) step(&c, t);
+    CHECK(own(&c, 0xF4) == -1 && c.st.claims == 0 && c.st.dead_claim == 1);
+    // es_mark_dead of an unknown hid makes the entry (a friend's kill of one not loaded here yet); hid 0 = nothing
+    CHECK(es_mark_dead(&c, 0xF5, 100) == 1 && es_find(&c, 0xF5) && es_mark_dead(&c, 0, 100) == 0);
+
+    // on_yield: called once when an enemy WE owned goes to somebody else (a claim sample), never for one we did not own
+    fake_reset(&c);
+    g_nyield = 0;
+    c.on_yield = fk_yield;
+    add_enemy(0xF6, 1, 0, 0);
+    add_enemy(0xF7, 39, 0, 0);
+    players2(&c, 0, 40);
+    step(&c, 0);
+    recv1(&c, 2, sm(0xF7, 39, 0), 10);
+    CHECK(own(&c, 0xF6) == 1 && own(&c, 0xF7) == 2);
+    claim1(&c, 2, sm(0xF6, 1, 0), 3000);
+    CHECK(own(&c, 0xF6) == 2 && g_nyield == 1 && g_yield_hid[0] == 0xF6);
+    claim1(&c, 2, sm(0xF7, 39, 0), 3100);  // (his already)
+    CHECK(g_nyield == 1);
+    // on_yield NULL (edmgcarry off): the yield as before
+    fake_reset(&c);
+    add_enemy(0xF8, 1, 0, 0);
+    players2(&c, 0, 40);
+    step(&c, 0);
+    claim1(&c, 2, sm(0xF8, 1, 0), 3000);
+    CHECK(own(&c, 0xF8) == 2 && strstr(g_log, "(claim: yield)"));
+}
+
 int main(void) {
     test_codec();
     test_election();
@@ -1463,6 +1545,7 @@ int main(void) {
     test_hit_wire();
     test_hit_sync();
     test_dead();
+    test_killed();
     printf("esync_test: %d/%d passed\n", runs - fails, runs);
     return fails ? 1 : 0;
 }

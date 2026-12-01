@@ -1,5 +1,5 @@
 {
- "build_id": "45c0a1787e1e6909",
+ "build_id": "2b9210ff0eaf3d44",
  "files": {
   "forms/anti_hits_l.bin": {
    "sha256": "520fe47129b2b56c9c6d8e4816fe0bd0f0c9eee9338a08f1f998324aa7e5365e",
@@ -322,12 +322,12 @@
    "size": 6291508
   },
   "hud/camp_seq.bin": {
-   "sha256": "943fa06b763426d7388c00c2c24461a530c7d0dbeb7845f4f40d7ac4945aa6e2",
-   "size": 204699
+   "sha256": "a339ef7fa95a1813a95ca4ac8db0689dcdb705f07451ab1b60e4596cf10badc3",
+   "size": 204803
   },
   "hud/camp_text.txt": {
-   "sha256": "ef8b48bdd36b244d6d9517c9808dbf2bc4f66569e0047ef3bc7c45229af407f3",
-   "size": 11146
+   "sha256": "2aaac5f2d19d46377b26bbed1fb15c2dec6b6f74c8ff79a12f2fb835ce87fb6f",
+   "size": 11313
   },
   "hud/cmd.bin": {
    "sha256": "b17c4dfb30b4d14bd29afed6a8a4342a8b617377b851ed267ecc7ab1fa9898e4",

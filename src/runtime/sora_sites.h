@@ -185,7 +185,9 @@
     /* s288 port of #54 / #58 / #59: these rows go at the END (a row in the middle moves the struct offsets an older DLL / exe */ \
     /* reads). The PlayerInfo pointer = the existing player_info row (1.9.0 0x7001e13ed0), no row of its own. */ \
     /* (eqtabs) BotW's quick weapon selector equips a pouch item (1.9.0 0x7100e25af4) with two calls: ui::PauseMenuDataMgr */ \
-    /* equip(mgr, item) 0x7100d9a4e0 (clears +0x24 on the items of the same type, sets the item's, updates the lists) and */  \
+    /* equip(mgr, item) 0x7100d9a4e0 (clears +0x24 on the items of the same type ONLY while its walk sees types < 4 = */      \
+    /* weapons / bows / arrows / shields, NOT armor 4..6: s293 VERIFIED static, sora_armfix_core.h; then sets the item's */  \
+    /* +0x24 and updates the lists) and */                                                                                  \
     /* the player request 0x7100e88fb0(item) (type 0: name +0x28, value +0x20, modifier -> 0x7100b24cdc). 1.9.0 VERIFIED */  \
     /* static (headless Ghidra, D:/KairiWork/ghidra/eq4.c / eq5.c); 1.8.2 not looked up = 0 (off) */                          \
     X(pouch_equip,             0x0ull,          0x7000d9a4e0ull)    \

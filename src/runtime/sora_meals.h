@@ -91,6 +91,69 @@ static bool meal_is_food(const char *nm) {
            !strncmp(nm, "Item_Boiled", 11);
 }
 
+// (s296) BotW's own heal of a food that is NOT a pot dish (roasted / frozen / boiled: Item_Roast*, Item_Chilled*, Item_Boiled*):
+// ActorInfo's cureItemHitPointRecover (quarter hearts). The pouch's cook data slot of such an entry holds 0 (s295: his
+// Item_RoastFish_01 healed +0), because BotW heals them from the actor's own value. Read ONCE from the player's RomFS through
+// the exe's exports fs_game_file + yaz0_unpack (both malloc'd by the same UCRT heap), the same file runtime/items.c reads.
+// Live "set mealcure 0" = the old behaviour (the cook data value only).
+#define MEAL_CURE_MAX 160
+static int g_meal_cure = 1;
+static struct { int state, n; struct { char name[40]; short q; } e[MEAL_CURE_MAX]; } MCURE;  // state 0 not read, 1 read, -1 failed
+static uint32_t mc_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static const char *mc_str(const uint8_t *d, size_t n, uint32_t table, uint32_t i) {
+    if (!table || table + 8 > n || i >= (mc_rd32(d + table) >> 8)) return NULL;
+    uint32_t o = table + mc_rd32(d + table + 4 + 4 * i);
+    return o < n ? (const char *)d + o : NULL;
+}
+static bool mc_get(const uint8_t *d, size_t n, uint32_t keys, uint32_t node, const char *key, uint8_t *type, uint32_t *value) {
+    if (node + 4 > n || d[node] != 0xc1) return false;
+    uint32_t c = mc_rd32(d + node) >> 8;
+    for (uint32_t i = 0; i < c && node + 12 + 8 * i <= n; i++) {
+        const uint8_t *e = d + node + 4 + 8 * i;
+        const char *k = mc_str(d, n, keys, mc_rd32(e) & 0xffffff);
+        if (k && !strcmp(k, key)) { *type = e[3], *value = mc_rd32(e + 4); return true; }
+    }
+    return false;
+}
+static void meal_cure_read(void) {
+    MCURE.state = -1, MCURE.n = 0;
+    HMODULE exe = GetModuleHandleA(NULL);
+    uint8_t *(*gf)(const char *, size_t *) = (uint8_t * (*)(const char *, size_t *))(void *)GetProcAddress(exe, "fs_game_file");
+    uint8_t *(*yz)(const uint8_t *, size_t, size_t *) = (uint8_t * (*)(const uint8_t *, size_t, size_t *))(void *)GetProcAddress(exe, "yaz0_unpack");
+    if (!gf || !yz) { LOG("[meals] cure: the exe has no fs_game_file / yaz0_unpack: roasted food keeps its cook data value\n"); return; }
+    ULONGLONG t0 = GetTickCount64();
+    size_t zn = 0, n = 0;
+    uint8_t *z = gf("Actor/ActorInfo.product.sbyml", &zn), *d = z ? yz(z, zn, &n) : NULL;
+    free(z);
+    if (!d || n < 16 || memcmp(d, "YB", 2)) { LOG("[meals] cure: no ActorInfo\n"); free(d); return; }
+    uint32_t keys = mc_rd32(d + 4), strs = mc_rd32(d + 8), actors, a, v;
+    uint8_t t;
+    if (!mc_get(d, n, keys, mc_rd32(d + 12), "Actors", &t, &actors) || t != 0xc0 || actors + 4 > n) { LOG("[meals] cure: no Actors\n"); free(d); return; }
+    uint32_t na = mc_rd32(d + actors) >> 8, vals = actors + 4 + ((na + 3) & ~3u);
+    for (uint32_t i = 0; i < na && vals + 4 * i + 4 <= n && MCURE.n < MEAL_CURE_MAX; i++) {
+        if (d[actors + 4 + i] != 0xc1) continue;
+        a = mc_rd32(d + vals + 4 * i);
+        if (!mc_get(d, n, keys, a, "name", &t, &v) || t != 0xa0) continue;
+        const char *nm = mc_str(d, n, strs, v);
+        if (!nm || !meal_is_food(nm) || !strncmp(nm, "Item_Cook_", 10) || strlen(nm) >= 40) continue;
+        if (!mc_get(d, n, keys, a, "cureItemHitPointRecover", &t, &v) || (t != 0xd1 && t != 0xd3) || (int)v <= 0 || (int)v > 400) continue;
+        strcpy(MCURE.e[MCURE.n].name, nm), MCURE.e[MCURE.n].q = (short)v, MCURE.n++;
+    }
+    free(d);
+    MCURE.state = 1;
+    LOG("[meals] cure: %d roasted / frozen / boiled foods with their own heal read from ActorInfo (%llu ms)%s\n", MCURE.n,
+        (unsigned long long)(GetTickCount64() - t0), MCURE.n ? "" : " (none: their cook data value stays)");
+    for (int i = 0; i < MCURE.n; i++)
+        if (g_meal_log || !strcmp(MCURE.e[i].name, "Item_RoastFish_01")) LOG("[meals] cure: %s heals %d quarter hearts\n", MCURE.e[i].name, MCURE.e[i].q);
+}
+static int meal_cure_q(const char *nm) {  // quarter hearts, or -1 (a pot dish, not found, or mealcure 0)
+    if (!g_meal_cure || !strncmp(nm, "Item_Cook_", 10)) return -1;
+    if (MCURE.state == 0) meal_cure_read();
+    for (int i = 0; i < MCURE.n; i++)
+        if (!strcmp(MCURE.e[i].name, nm)) return MCURE.e[i].q;
+    return -1;
+}
+
 // one element flag's string: the self-pointing mStringTop inside the element. s98 VERIFIED LIVE: elements are 0x68 apart
 // (vptr, +8 = the twin element in the other TriggerParam, +0x10 FixedSafeString<64>: top +0x18 = obj+0x24, size 0x40),
 // so the search stays inside 0x68 bytes (a wider window reads the NEXT element's name).
@@ -193,6 +256,41 @@ static void meal_eat_load(void) {
     LOG("[meals] eaten tally restored: %d dish names\n", EAT.n);
 }
 
+// (s296) how many a STACKED food entry holds (roasted / frozen / boiled food stacks in one pouch entry; pot dishes never do):
+// gdt PorchItem_Value1 = the s32 array of 420 in the s32 array group (TriggerParam +0xa8 count / +0xb0 ptr, the s98 recon dump),
+// element = vptr, twin, +0x10 s32 (GUESS: the vec2 elements' layout; the "[meals] stack" line shows the value read).
+// Returns the s32 element array, or 0 (then every entry counts 1, as before).
+static int g_meal_stack = 1;
+static uint64_t meal_value1(void) {
+    const SoraSites *ss = sora_sites();
+    if (!g_meal_stack || !ss || !ss->gdt_mgr || !rd_ok(ss->gdt_mgr, 8)) return 0;
+    uint64_t mgr = *(const uint64_t *)(uintptr_t)ss->gdt_mgr;
+    if (!rd_ok(mgr + 0xbd8, 16)) return 0;
+    uint64_t tp = *(const uint64_t *)(uintptr_t)(mgr + (g_meal_tp ? 0xbd8 : 0xbe0));
+    if (!rd_ok(tp, 8)) return 0;
+    uint64_t param = *(const uint64_t *)(uintptr_t)tp;
+    if (!rd_ok(param + 0xa8, 16)) return 0;
+    uint32_t n = *(const uint32_t *)(uintptr_t)(param + 0xa8);
+    uint64_t arr = *(const uint64_t *)(uintptr_t)(param + 0xb0);
+    if (n == 0 || n > 4096 || !rd_ok(arr, 8ull * n)) return 0;
+    uint64_t found = 0;
+    int nfound = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t af = ((const uint64_t *)(uintptr_t)arr)[i];
+        if (!rd_ok(af, 16) || *(const uint32_t *)(uintptr_t)af != 420) continue;
+        uint64_t el = *(const uint64_t *)(uintptr_t)(af + 8);
+        if (rd_ok(el, 8ull * 420)) found = el, nfound++;
+    }
+    return nfound == 1 ? found : 0;  // (two 420 s32 arrays = not sure which is Value1: count 1 each, as before)
+}
+static int meal_stack_n(uint64_t v1, int i) {  // the entry's stack size, 1 when unknown / unreadable / out of range
+    if (!v1 || i < 0 || i >= 420) return 1;
+    uint64_t o = ((const uint64_t *)(uintptr_t)v1)[i];
+    if (!rd_ok(o, 0x14)) return 1;
+    int v = *(const int32_t *)(uintptr_t)(o + 0x10);
+    return v >= 1 && v <= 999 ? v : 1;
+}
+
 static void meal_scan(void) {
     if (g_meal_find) g_meal_find = 0, meal_find();
     uint64_t el = 0;
@@ -200,7 +298,7 @@ static void meal_scan(void) {
     if (!meal_porch(&el, &cnt)) { if (g_meal_log) LOG("[meals] PorchItem not found\n"); MEAL.n = 0; return; }
     struct { char name[40]; int count, nh; short hp[MEAL_HP]; uint8_t ki[MEAL_HP]; } t[MEAL_MAX];
     int nt = 0, nstr = 0, fdish = -1, food = 0;
-    uint64_t c0 = g_meal_hp ? meal_cook0() : 0;
+    uint64_t c0 = g_meal_hp ? meal_cook0() : 0, v1 = meal_value1();
     for (int i = 0; i < cnt; i++) {
         char nm[64];
         uint64_t obj = ((const uint64_t *)(uintptr_t)el)[i];
@@ -220,9 +318,19 @@ static void meal_scan(void) {
         int j = 0;
         while (j < nt && strcmp(t[j].name, nm)) j++;
         if (j == nt) { if (nt >= MEAL_MAX) continue; strcpy(t[nt].name, nm), t[nt].count = 0, t[nt].nh = 0, nt++; }
-        t[j].count++;
+        int sn = strncmp(nm, "Item_Cook_", 10) ? meal_stack_n(v1, i) : 1;  // (s296) a stacked roasted / frozen / boiled food
+        t[j].count += sn;
+        if (sn > 1 || g_meal_log) {
+            static char said[40];
+            static int said_n;
+            if (strcmp(said, nm) || said_n != sn) strcpy(said, nm), said_n = sn, LOG("[meals] stack: %s porch[%d] holds %d (PorchItem_Value1)\n", nm, i, sn);
+        }
         if (t[j].nh < MEAL_HP) {
             int hq = meal_cook_hp(c0, fi);
+            if (hq <= 0) {  // (s296) a roasted / frozen / boiled food: BotW's own actor heal (meal_cure_q)
+                int cq = meal_cure_q(nm);
+                if (cq > 0) hq = cq;
+            }
             float ef = -1, lv = 0;
             if (!ki_cook1(fi, &ef, &lv)) ef = -1;
             t[j].ki[t[j].nh] = (uint8_t)ki_pick(hq, ef, lv);  // (s131 kh2item)
@@ -343,6 +451,7 @@ static void meal_heal_now(const char *nm, int q, bool own) {
     extern int g_hud_life_max;
     int before = linkpos_link_life();
     if (g_kh2item && MIT.ki > KI_NONE) q = ki_apply(MIT.ki, q), MIT.ki = KI_NONE;  // (s131 kh2item: the KH2 item's MP / Drive extras, or its HP percent)
+    q = pab_item(q, "HP (quarter hearts)");  // (s293 abil2 Item Boost: x1.5 rounded up; itemboost 0 = unchanged)
     int v = q > 0 && before > 0 ? link_heal(q) : before;  // (an elixir heals 0; a Sora who died on the way gets nothing)
     LOG("[meals] ate %s: life %d -> %d (max %d, +%d quarter hearts %s)\n", nm, before, v, g_hud_life_max, q,
         own ? "= the dish's CookEffect0" : "GUESS mealq");
@@ -591,6 +700,9 @@ static bool meal_live_set(const char *key, int v) {
     else if (!strcmp(key, "kh2itemlog")) g_kh2item_log = v != 0;
     else if (!strcmp(key, "mealq")) g_meal_q = v < 1 ? 1 : v > 120 ? 120 : v;
     else if (!strcmp(key, "meallog")) g_meal_log = v < 0 ? 0 : v;  // (s97: 2 = dump the porch names once)
+    else if (!strcmp(key, "mealtally") && v == 0) EAT.n = 0, meal_eat_save(), MEAL.tick = 0, LOG("[meals] eaten tally cleared (the next scan lists the pouch as it is)\n");  // (s296 one-shot: a tally left from before mealstack)
+    else if (!strcmp(key, "mealstack")) g_meal_stack = v != 0, MEAL.tick = 0, LOG("[meals] mealstack %d (%s)\n", g_meal_stack, g_meal_stack ? "a stacked food counts its PorchItem_Value1" : "every pouch entry counts 1 (old)");
+    else if (!strcmp(key, "mealcure")) g_meal_cure = v != 0, MEAL.tick = 0, LOG("[meals] mealcure %d (%s)\n", g_meal_cure, g_meal_cure ? "roasted / frozen / boiled food heals BotW's own ActorInfo value" : "cook data value only (old)");
     else if (!strcmp(key, "mealfx")) g_meal_fx = v != 0, LOG("[meals] mealfx %d: KH2 item-use visual effects (system.0 / .1)\n", g_meal_fx);  // (s99 potfx)
     else if (!strcmp(key, "mealanim")) g_meal_anim = v != 0, LOG("[meals] mealanim %d: %s\n", g_meal_anim, g_meal_anim ? "KH2 item motion + SE, heal 30 frames after the use_item frame" : "instant heal");  // (s98 potion)
     else if (!strcmp(key, "mealhp")) g_meal_hp = v != 0;  // (s98: 1 = each dish heals its own CookEffect0 value, 0 = flat mealq)

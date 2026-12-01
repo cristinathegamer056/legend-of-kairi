@@ -702,7 +702,7 @@ void sora_draw_off(void) {  // (s54: every actor, see sora_draw.h)
 // The two baked poses <clock> falls between for slot <d> (<clock> clamped to the slot's frames), and the blend weight
 // of the second (0 at a baked frame): the pose = m0 + (m1 - m0) * u per matrix element.
 static void pose_sample(const DrawActor *a, const PDir *d, float clock, const float **m0, const float **m1, float *u) {
-    if (clock < 0) clock = 0;
+    if (!(clock >= 0)) clock = 0;  // (s293 mpsec5 F1: also NaN: (int)NaN was INT_MIN, a read 6 TB before the bake)
     float maxf = (float)(d->poses - 1);
     if (clock > maxf) clock = maxf;
     int f0 = (int)clock, f1 = f0 + 1 < d->poses ? f0 + 1 : f0;

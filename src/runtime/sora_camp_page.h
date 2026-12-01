@@ -7,11 +7,15 @@
 #include "sora_abil.h"
 #include "sora_cust.h"
 #include "sora_kb.h"
-#define CP_DB_ROWS 20             // (s140/s141/s146 dbgmenu) Debug page rows, shown top to bottom: Become Sora, Outfit, Auto Outfits, Party 1, Party 2 (s217 / s220), Sora Level, Keyblades, Drive Forms, Infinite Drive, Infinite MP, Drive Form, Mickey Rescue (s233), Summons, All Abilities, God Mode, High Jump, Aerial Dodge (dbgjump), Gyro Aim (dbggyro), No Clip
+#include "sora_dbgcoop_core.h"  // (s293 dbgcoop: the Co-op Tests rows after the Debug page's own; DBC_N = 0 when SORA_COOPDBG is 0)
+#define CP_DB_BASE_ROWS 20        // (s293 dbgcoop: the Debug page's own rows = sora_dbgmenu.h DBM_NROWS; the co-op rows follow, backend row = shown row)
+#define CP_DB_ROWS (CP_DB_BASE_ROWS + DBC_N)
+// was: #define CP_DB_ROWS 20             // (s140/s141/s146 dbgmenu) Debug page rows, shown top to bottom: Become Sora, Outfit, Auto Outfits, Party 1, Party 2 (s217 / s220), Sora Level, Keyblades, Drive Forms, Infinite Drive, Infinite MP, Drive Form, Mickey Rescue (s233), Summons, All Abilities, God Mode, High Jump, Aerial Dodge (dbgjump), Gyro Aim (dbggyro), No Clip
 // (s146 outfit) the BACKEND row of each shown row (dbm_set / dbm_state in sora_dbgmenu.h: 0 level, 1 Keyblades, 2 Drive Forms, 3 Summons, 4 All Abilities, 5 God, 6 No Clip, 7 Become Sora, 8 Outfit, 9 Auto Outfits,
 // 10 Party 1 = the character in Donald's place, 11 Party 2 = in Goofy's place (s220 members: the values = sora_pchar.h PCH_* ids),
 // (s233) 12 Infinite Drive, 13 Drive Form (0 Off, 1 Valor .. 6 Anti), 14 Mickey Rescue (0 Off, 1 Any Enemy, 2 Now), 15 Infinite MP
-static const int CP_DB_ORD[CP_DB_ROWS] = {7, 8, 9, 10, 11, 0, 1, 2, 12, 15, 13, 14, 3, 4, 5, 16, 17, 19, 18, 6};  // (qrun: Quick Run = 19 after Aerial Dodge)  // (dbgjump: High Jump / Aerial Dodge = 16 / 17 before No Clip: every earlier shown row keeps its place, No Clip stays last)  // (s217 riku / s220: Party 1 / 2 = backend 10 / 11, shown after Auto Outfits; s233: 12 / 15 / 13 / 14 after Drive Forms)
+static const int CP_DB_ORD[CP_DB_BASE_ROWS] = {7, 8, 9, 10, 11, 0, 1, 2, 12, 15, 13, 14, 3, 4, 5, 16, 17, 19, 18, 6};  // (qrun: Quick Run = 19 after Aerial Dodge)  // (dbgjump: High Jump / Aerial Dodge = 16 / 17 before No Clip: every earlier shown row keeps its place, No Clip stays last)  // (s217 riku / s220: Party 1 / 2 = backend 10 / 11, shown after Auto Outfits; s233: 12 / 15 / 13 / 14 after Drive Forms)
+#define CP_DB_BE(i) ((i) < CP_DB_BASE_ROWS ? CP_DB_ORD[(i)] : (i))  // (s293 dbgcoop) shown row -> backend row (the co-op rows: the same number)
 
 // (s111 roxmenu) 1 = Roxas is the body (RX.on, set by camp_vals at open): the camp lists ONE member, "Roxas" (KH2's prologue
 // menu has no party; GUESS), no Donald / Goofy plates / rows. A literal text wins over msg_key, so his name is a text.
@@ -38,6 +42,7 @@ typedef struct { int munny; int time_s; int lv[3]; int hp[3], hp_max[3], mp[3], 
                  int arm_n; char arm_name[3][24]; int arm_def[3];  // (s120 eqlook) Link's worn armor (Head / Body / Legs) for the Armor rows
                  int db_v[CP_DB_ROWS], db_real_lv;  // (s140 dbgmenu; s146: by BACKEND row) the Debug page's values at open: test level (0 = Off), toggles 0/1, Outfit 0..4; the real level
                  uint32_t db_party_have;  // (s220 members) bit c = character c may be offered on the Party rows (installed bake: sora_party.h party_have_mask)
+                 char db_fname[DBC_FRIENDS][DBC_FNAME];  // (s293 dbgcoop) the friends' names by net slot (Warp to Friend; "" = none)
                  int db_party_none;       // (s233) 1 = the Party rows offer "None" (PCH_NONE) after the characters (the game sets it; 0 = the s220 rows)
                  int eq_base_str, eq_base_mag;  // eq_base_* = Sora's Str / Mag without the Keyblade (0 / 0 = use st[0])
                  int wpn_on, wpn_use, wpn_atk, wpn_life, wpn_life_max; char wpn_name[32], wpn_actor[48];  // (botwpic: wpn_actor)
@@ -68,6 +73,7 @@ typedef struct { int state, row, timer, held, layout_l2, layout_f, page, who, ne
                  int eq_wpnrow;  // (s128 wpnmenu) 1 = the Weapons row shows Link's BotW weapon (set before each equip tree build)
                  int eq_top;  // (s89 kb) the picker's first shown entry (owned list position)
                  int eq_vis;  // (s289 b9fix) cp_eq_vis_rows() at the picker's last build: eqlayout flipped while it is open = re-clamp + rebuild
+                 char db_fname[DBC_FRIENDS][DBC_FNAME];  // (s293 dbgcoop) copied from CpVals at open / by the glue
                  int db_row, db_top, db_v[CP_DB_ROWS], db_rebuild, db_rep;  // (s140 dbgmenu; s146: db_row = SHOWN row, db_v by BACKEND row) the Debug page: cursor row, the values (test level 0 = Off, toggles, Outfit), rebuild asked by the glue, hold-repeat count
                  uint64_t held_btn;  // (s140) the buttons held this present (set by the glue before cp_tick; the Debug page's hold-to-repeat)
                  abm_t ab_on; int sc[CUST_SLOTS]; int kb[KB_SLOTS]; CsTree tree; int root[7]; } CampPage;  // zero = CLOSED
@@ -650,6 +656,7 @@ static void cp_tick(CampPage *p, const CampSeq *s, CsOut *o, uint32_t pause_stat
                 }
                 if (p->row == CP_ROW_DEBUG) {  // (s140 dbgmenu)
                     memcpy(p->db_v, v->db_v, sizeof p->db_v), p->db_row = 0, p->db_top = 0, p->db_rep = 0;
+                    memcpy(p->db_fname, v->db_fname, sizeof p->db_fname);  // (s293 dbgcoop)
                     cp_switch_(p, 5);
                     out->se = CP_SE_DECIDE; out->log = "debug menu";
                     cp_draw_(p, s, o);

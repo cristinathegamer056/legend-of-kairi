@@ -9,8 +9,8 @@
 //   (s223) D:/SoraBotW/sb/s223/cloud/sbuild/out/party: cloud_*.bin)
 // build (worktree root, UCRT64 clang): clang -O1 -g -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers
 //        -Iruntime runtime/test/party_test.c -o <out>/party_test.exe
-// (s289: the default bake dirs above were scratch and are gone; run on the installed bakes, the members as <root>/<key>/ copies:
-//   party_test.exe D:/SoraBotW/data/party D:/SoraBotW/data/party <root: auron/ mulan/ aladdin/ sparrow/> D:/SoraBotW/data/party)
+// (s289: the default bake dirs above were scratch and are gone; s293: every default is now D:/SoraBotW/data/party and the
+//   members root may be flat (<root>/<key>_*.bin) or the old <root>/<key>/ layout, so a plain party_test.exe runs on the installed bakes)
 #include <stdarg.h>
 #include <stdio.h>
 static int g_verbose;
@@ -87,18 +87,26 @@ static bool same_run(const Run *a, const Run *b) {
            !memcmp(a->starts, b->starts, sizeof a->starts);
 }
 
-// the files a stand-in needs (the glue's party_char_data: model + pose + motion) under dir/<key>/
-static bool member_files(const char *root, int c) {
+// the files a stand-in needs (the glue's party_char_data: model + pose + motion) in dir
+static bool member_files_in(const char *dir, int c) {
     static const char *const W[3] = {"model", "pose", "motion"};
     for (int k = 0; k < 3; k++) {
         char p[512];
-        snprintf(p, sizeof p, "%s/%s/%s_%s.bin", root, PCH_TAB[c].key, PCH_TAB[c].key, W[k]);
+        snprintf(p, sizeof p, "%s/%s_%s.bin", dir, PCH_TAB[c].key, W[k]);
         FILE *f = fopen(p, "rb");
         if (!f) return false;
         fclose(f);
     }
     return true;
 }
+// (s293) his folder: root/<key>/ (the old s220 scratch layout) or root itself (flat, as installed in data/party)
+static const char *member_dir(const char *root, int c, char *dir, size_t n) {
+    snprintf(dir, n, "%s/%s", root, PCH_TAB[c].key);
+    if (member_files_in(dir, c)) return dir;
+    snprintf(dir, n, "%s", root);
+    return dir;
+}
+static bool member_files(const char *root, int c) { char d[512]; return member_files_in(member_dir(root, c, d, sizeof d), c); }
 // the glue's first load of a stand-in into a slot (party_swap's order: begin, his bakes, take); returns his hit slot count
 static int load_member(int slot, int c, const char *dir, int *nmot, int *got) {
     char p[512];
@@ -136,10 +144,11 @@ static const MemberRef MEM[4] = {
 };
 
 int main(int argc, char **argv) {
-    const char *rdir = argc > 1 ? argv[1] : "D:/SoraBotW/sb/s217/riku/bake2";  // (s218: the 60 fps fix)
+    // (s293) every default = the installed bakes (read only): the s217 / s220 / s223 scratch dirs are gone (segfault on Riku's)
+    const char *rdir = argc > 1 ? argv[1] : "D:/SoraBotW/data/party";  // (s218: the 60 fps fix)
     const char *ddir = argc > 2 ? argv[2] : "D:/SoraBotW/data/party";
-    const char *mroot = argc > 3 ? argv[3] : "D:/SoraBotW/sb/s220/members/bake";
-    const char *cdir = argc > 4 ? argv[4] : "D:/SoraBotW/sb/s223/cloud/sbuild/out/party";  // (s223)
+    const char *mroot = argc > 3 ? argv[3] : "D:/SoraBotW/data/party";
+    const char *cdir = argc > 4 ? argv[4] : "D:/SoraBotW/data/party";  // (s223)
     g_verbose = getenv("PARTY_TEST_V") != NULL;
     char p[512];
 
@@ -231,7 +240,7 @@ int main(int argc, char **argv) {
         uint32_t have = 0;
         for (int c = PCH_AURON; c < PCH_N; c++)
             if (member_files(mroot, c)) have |= 1u << c;
-        CHECK(have == (1u << PCH_AURON | 1u << PCH_MULAN | 1u << PCH_ALADDIN | 1u << PCH_SPARROW));  // (Cloud's bake is not in that root)
+        CHECK((have & ~(1u << PCH_CLOUD)) == (1u << PCH_AURON | 1u << PCH_MULAN | 1u << PCH_ALADDIN | 1u << PCH_SPARROW));  // (s293: Cloud's bake sits in data/party too, the s220 root had none)
         uint32_t none = 0;
         for (int c = PCH_RIKU; c < PCH_N; c++)
             if (member_files("D:/SoraBotW/sb/s220/members/no_such_dir", c)) none |= 1u << c;
@@ -288,6 +297,10 @@ int main(int argc, char **argv) {
         snprintf(p, sizeof p, "%s/%s_hits.bin", ddir, PARTY[i].name);
         CHECK(party_hits_load(i, p) > 0);
     }
+    if (fails) {  // (s293) the fights below need these bakes (an empty motion table crashed the run): stop with a FAIL instead
+        printf("FAILED: Donald / Goofy bakes missing in %s (%d/%d checks passed)\n", ddir, runs - fails, runs);
+        return 1;
+    }
     static __typeof__(P) P0;  // the party state as a fresh DLL has it (the run's start)
     P0 = P;
     PartyDef d0 = PARTY[0], g0 = PARTY[1];
@@ -321,9 +334,9 @@ int main(int argc, char **argv) {
     printf("  Riku's bakes: %d of 7 loco / blow slots, %d motion slots, %d hit slots\n", got, PMOT_N[0], nh);
     CHECK(got == 7 && PMOT_N[0] == 39 && nh == 4);
     CHECK(PARTY[0].frames[0] == 140 && PARTY[0].frames[1] == 64 && PARTY[0].frames[2] == 44 && PARTY[0].bframes[0] == 240 && PARTY[0].bframes[1] == 76);
-    CHECK(pmot_find(0, 604) && pmot_find(0, 604)->frames == 68 && pmot_find(0, 724)->frames == 264 &&  // (s218: A300 / A330 are 60 fps motions)
-           pmot_find(0, 608)->frames == 52 && pmot_find(0, 14) && pmot_find(0, 22));
-    CHECK(phit_find(0, 604) && phit_find(0, 604)->nwin == 3 && phit_find(0, 608)->nwin == 2 && phit_find(0, 604)->win[1].power == 100);
+    CHECK(pmot_find(0, 604) && pmot_find(0, 604)->frames == 68 && pmot_find(0, 724) && pmot_find(0, 724)->frames == 264 &&  // (s218: A300 / A330 are 60 fps motions)
+           pmot_find(0, 608) && pmot_find(0, 608)->frames == 52 && pmot_find(0, 14) && pmot_find(0, 22));  // (s293: NULL-safe, a missing bake = FAIL, not a segfault)
+    CHECK(phit_find(0, 604) && phit_find(0, 604)->nwin == 3 && phit_find(0, 608) && phit_find(0, 608)->nwin == 2 && phit_find(0, 604)->win[1].power == 100);
     party_char_take(0, PCH_RIKU);
     CHECK(g_pchar[0] == PCH_RIKU && PCS[PCH_RIKU].ok && PENT[0] == PENT_RIKU && PENT_N[0] == 6 && party_lv_tab(0) == PARTY_LV_RIKU);
     CHECK(pc_find_entry(0, "fire") < 0 && pc_find_entry(0, "cure") < 0 && pc_find_entry(0, "thunder") < 0 && pc_find_entry(0, "attack1") == 2);
@@ -407,7 +420,7 @@ int main(int argc, char **argv) {
         const MemberRef *M = &MEM[k];
         const char *nm = PCH_TAB[M->c].name;
         char dir[512];
-        snprintf(dir, sizeof dir, "%s/%s", mroot, PCH_TAB[M->c].key);
+        member_dir(mroot, M->c, dir, sizeof dir);
         int nmot, gotk, nhk = load_member(0, M->c, dir, &nmot, &gotk);
         printf("  %s's bakes: %d of 7 loco / blow slots, %d motion slots, %d hit slots\n", nm, gotk, nmot, nhk);
         CHECK(gotk == 7 && nmot == M->nmot && nhk == M->nhit && g_pchar[0] == M->c && PCS[M->c].ok && PARTY[0].side == 1);

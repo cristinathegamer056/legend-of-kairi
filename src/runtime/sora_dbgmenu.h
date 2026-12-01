@@ -53,7 +53,7 @@ _Static_assert(CP_DB_OUTFITS == OF_N, "s263: the camp Debug page's Outfit tags (
 // help / value list in sora_camp_dbg.h + a place in CP_DB_ORD + its case in dbm_set / dbm_state / dbm_persist + a DBM_KEYS entry
 enum { DBM_R_LV, DBM_R_KB, DBM_R_FORMS, DBM_R_SMN, DBM_R_AB, DBM_R_GOD, DBM_R_CLIP, DBM_R_SORA, DBM_R_OUTFIT, DBM_R_AUTOOUT, DBM_R_PARTY1,
        DBM_R_PARTY2, DBM_R_INFDRIVE, DBM_R_FORM, DBM_R_MICKEY, DBM_R_INFMP, DBM_R_HJUMP, DBM_R_ADODGE, DBM_R_GYRO, DBM_R_QRUN, DBM_NROWS };
-_Static_assert(DBM_NROWS == CP_DB_ROWS, "sora_camp_page.h CP_DB_ROWS = the backend rows here");
+_Static_assert(DBM_NROWS == CP_DB_BASE_ROWS, "sora_camp_page.h CP_DB_BASE_ROWS = the backend rows here (s293: the Co-op Tests rows after them are sora_dbgcoop.h's, never saved)");
 
 static struct {
     int kb, forms, smn;            // 1 = ON

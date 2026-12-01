@@ -1,13 +1,13 @@
 """Host test for the sorabuild step "nethorse" (s292, steps/nethorse.py): the player build makes the horse puppets.
 
   python -E -B tools/sorabuild/nethorse/test_nethorse_step.py [--romfs <BotW romfs> --tmp <scratch dir> [--lab <data dir>]]
-Always (no game bytes): nethorse/targets.txt = the step's outputs (53, all inside overlay/); OFF (default config): no step,
+Always (no game bytes): nethorse/targets.txt = the step's outputs (67 since s292 mane, all inside overlay/); OFF (default config): no step,
 not in --list, no file in targets.txt or either manifest (their build ids = verify.py's formula); ON (config nethorse true):
 the step, the other steps unchanged, the ResourceSizeTable / ActorInfo have one writer (or later writers depend on nethorse),
 no other step writes a puppet, and an update to a turned-on release re-runs only this step (installer/update.py owners).
 If targets.txt lists them (turned on): every one there and in both manifests.
 With --romfs (read only) + --tmp (a scratch folder, emptied): the step on a scratch install: its files = the bake manifest's
-(and the shipped one's when turned on), "Turning it on" step 3 (verify.py --merge) on manifest copies: old entries kept, 53
+(and the shipped one's when turned on), "Turning it on" step 3 (verify.py --merge) on manifest copies: old entries kept, 67
 added, new build id, verify --expect ALL SAME, a bad reference refused; a second run gives the same bytes, a stale OnlineHorse_* pack goes, a foreign ActorInfo / RSTB in the
 overlay and a lab install record (nethorse.s289.json) are refused with nothing written, a romfs that bakes another set is
 refused. With --lab: every file of the lab's install record (nethorse.s289.json "added") byte-identical to the step's.
@@ -75,9 +75,9 @@ def list_text(tmp, on):
 
 def static_checks(tmp):
     outs = NH.outputs()
-    check(len(outs) == 53, "nethorse/targets.txt: 53 files (%d)" % len(outs))
+    check(len(outs) == 67, "nethorse/targets.txt: 67 files (%d)" % len(outs))
     check(all(o.startswith("overlay/") for o in outs), "every nethorse target is inside overlay/")
-    check(sum(o.startswith("overlay/Actor/Pack/OnlineHorse_") for o in outs) == 50, "50 puppet packs")
+    check(sum(o.startswith("overlay/Actor/Pack/OnlineHorse_") for o in outs) == 64, "64 puppet packs (s292 mane: + 14 manes)")
     check(set(NH.TABLES) | {"overlay/horse.txt"} <= set(outs), "ActorInfo, ResourceSizeTable and horse.txt are targets")
     # OFF (the default): no step, no target, no manifest entry
     off = SBMAIN.load_steps({})
@@ -128,7 +128,7 @@ def static_checks(tmp):
         o in outs and o not in NH.TABLES or o.startswith("overlay/Actor/Pack/OnlineHorse_") or o == "overlay/horse.txt"
         for o in s.outputs)]
     check(not clash, "no other step writes a puppet / horse.txt (%s)" % (", ".join(clash) or "none"))
-    # an update from a release without the puppets to one with them on: the 53 new files are owned by nethorse alone
+    # an update from a release without the puppets to one with them on: the 67 new files are owned by nethorse alone
     lt_on = list_text(tmp, True)
     check(lt_on.splitlines() and set(lt_on.splitlines()) - set(lt_off.splitlines()) ==
           {ln for ln in lt_on.splitlines() if ln.startswith("nethorse ")}, "  --list on = off + the nethorse line")
@@ -164,7 +164,7 @@ def merge_checks(tmp, data):
         outs = NH.outputs()
         check(r.returncode == 0 and "manifest merged" in r.stdout, "verify.py --merge into a copy of %s" % m)
         check(all(new["files"].get(k) == v for k, v in old["files"].items()) and set(new["files"]) == set(old["files"]) | set(outs),
-              "  every old entry kept, the 53 added")
+              "  every old entry kept, the 67 added")
         check(build_id(new["files"]) == new["build_id"] != old["build_id"], "  a new build id by the formula (%s)" % new["build_id"])
         # the player's check of a turned-on build: verify --expect over the nethorse targets
         r2 = subprocess.run([sys.executable, "-E", "-P", "-B", os.path.join(SB, "verify.py"), "--out", data, "--expect", cp,

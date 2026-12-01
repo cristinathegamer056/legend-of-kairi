@@ -43,7 +43,8 @@ static inline void peer_set_name(NetPeer *p, const char *name) {
 // HELLO with its packet seq: a seq older than the newest SNAP from the same player = that side restarted -> reset
 static inline void peer_on_hello_seq(NetPeer *p, uint8_t player, const char *name, int seq, uint64_t now_ms) {
     bool restarted = p->st == PEER_NONE || player != p->player ||
-                     (seq >= 0 && p->n > 0 && !net_seq_newer((uint16_t)seq, p->last_seq));
+                     (seq >= 0 && p->n > 0 && !net_seq_newer((uint16_t)seq, p->last_seq) &&
+                      (uint16_t)(p->last_seq - (uint16_t)seq) > 256);
     if (restarted) peer_reset(p, player);
     peer_set_name(p, name);
     p->st = PEER_LIVE;
@@ -182,7 +183,7 @@ static inline PeerPose peer_sample(const NetPeer *p, uint64_t now_ms) {
 // (Task 6) a sampled clock past its motion's end, as sora.c's own motion end: a loop (flags & 1, frames > loop) wraps
 // into [loop, frames), anything else holds at frames; frames <= 0 (motion unknown here) = as it is
 static inline float peer_clock_wrap(float clock, int frames, int loop, bool loops) {
-    if (clock < 0) return 0;
+    if (!(clock >= 0) || !(clock <= 3.0e38f)) return 0;  // (s293 mpsec5 F1: NaN / Inf / negative = frame 0; fmodf(Inf) was NaN)
     if (frames <= 0 || clock < (float)frames) return clock;
     if (loops && frames > loop) return (float)loop + fmodf(clock - (float)frames, (float)(frames - loop));
     return (float)frames;
@@ -228,8 +229,23 @@ static inline int peer_take_events(NetPeer *p, const NetSnap *s, NetEvent out[NE
 #endif
 #define NET_INQ 64       // incoming fresh events per peer waiting for the avatar's NET_INTERP_MS delay (Valor drive bursts)
 #define NET_RFX_N 256    // his moving fx by event seq
+#define NET_BFX_N 8      // (s299 L2) his shot booms' fx copies (a ring; net_rfx_room counts them with rfx)
 
 typedef struct { NetEvent ev; uint64_t at; } NetInEvent;  // a fresh remote event + its arrival ms (avatar delays it)
+// (s298, review 3 S3 + S6) a budget of fresh events per friend: NET_EV_BUDGET per 100 ms (refilled smoothly), at most
+// NET_EV_BUDGET at once; past it a fresh event is dropped (counted). GUESS: 24 / 100 ms = 240 a second, far above a Valor
+// drive burst (NET_INQ 64 waits 100 ms: about 640 a second would fill it). Seq stepping by 64 = 12 fresh a SNAP is cut here.
+#define NET_EV_BUDGET 24
+typedef struct { float left; uint64_t at; } NetEvBudget;
+static inline bool net_ev_budget_take(NetEvBudget *b, uint64_t now) {
+    if (!b->at || now < b->at) b->left = NET_EV_BUDGET;
+    else b->left += (float)NET_EV_BUDGET * (float)(now - b->at) * 0.01f;
+    if (b->left > NET_EV_BUDGET) b->left = NET_EV_BUDGET;
+    b->at = now ? now : 1;
+    if (b->left < 1.0f) return false;
+    b->left -= 1.0f;
+    return true;
+}
 // (Task 8) a remote fx spawned by event seq k: our copy's handle + 1 (0 = none), its places, a pending kill / fadeout
 typedef struct { int h1; uint32_t gen; FxTrack tr; bool kill; uint8_t kflags; float fade; uint64_t kill_at; uint32_t born; } NetRemoteFx;
 typedef struct {
@@ -245,8 +261,12 @@ typedef struct {
     char area[NET_AREA_MAX + 1]; uint64_t area_ms; NetEsSeen ars; bool hidden, area_said; char area_said_txt[NET_AREA_MAX + 1];
     NetInEvent inq[NET_INQ]; int ninq;
     NetRemoteFx rfx[NET_RFX_N];
+    NetRemoteFx bfx[NET_BFX_N]; int bfx_next;  // (s299, review 4 L2) his shot booms' fx copies: counted in the NET_RFX_MAX cap
     uint64_t joined_ms, last_recv_ms, last_snap_ms;  // (s187: last_snap_ms + st.snap = the "net diag" slot line)
-    struct { uint32_t recv, stale, ev_fresh, ev_played, lost_in, snap; } st;
+    struct { uint32_t recv, stale, ev_fresh, ev_played, lost_in, snap, ev_over; } st;  // (ev_over: s298 S3, past the budget)
+    NetEvBudget evb;                // (s298 S3) his fresh events' budget
+    bool sk_set; uint8_t sk[32];    // (s293 mpsec5 F4) the static X25519 key of the copy this slot is (UDP room: sora_net_udp.h nudp_slot_bind)
+    bool id_set; uint8_t id;        // (s293 mpsec6 N2) its player id, fixed with sk at the binding (UDP room: nudp_id_check_k rule 4)
 } NetPeerSlot;
 
 // slot of (ip, port), else (same ip, same player id: his port changed), else -1

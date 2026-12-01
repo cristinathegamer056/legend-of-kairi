@@ -221,6 +221,8 @@
 547 id 0x2859    # ability 158 description
 548 id 0x4e28    # ability 539 name
 549 id 0x4e29    # ability 539 description
+550 id 0x4e83    # ability 564 name (Dodge Roll, AB_TAB row 50 since s110; 03system item record name 0xce83 & 0x7fff, s293)
+551 id 0x4e84    # ability 564 description
 600 id 0x0463    # Armor (tag, s120 eqlook, Equipment page kind 7)
 601 id 0x464c    # Ability (panel label, s120 eqlook)
 610 id 0x2f63    # ability 162 name (Keyblade ability not in AB_TAB: Sleeping Lion, s120 eqlook)

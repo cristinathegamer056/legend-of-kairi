@@ -126,6 +126,9 @@ HANDLE sw_CreateThread(LPTHREAD_START_ROUTINE fn, LPVOID arg);
 DWORD sw_WaitForSingleObject(HANDLE h, DWORD ms);
 BOOL sw_CloseHandle(HANDLE h);
 void *sw_self_module(void);
+DWORD sw_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size);
+BOOL sw_SetEnvironmentVariableA(LPCSTR name, LPCSTR value);
+int sw_putenv_s(const char *name, const char *value);
 #define VirtualQuery sw_VirtualQuery
 #define VirtualProtect sw_VirtualProtect
 #define VirtualAlloc sw_VirtualAlloc
@@ -167,21 +170,12 @@ static inline void GetLocalTime(SYSTEMTIME *s) {
     s->wMilliseconds = (WORD)(ts.tv_nsec / 1000000);
 }
 
-// environment (one libc environment on Linux: the exe's getenv sees the DLL's SetEnvironmentVariableA, unlike Windows)
-static inline DWORD GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size) {
-    const char *v = getenv(name);
-    if (!v) return 0;
-    size_t n = strlen(v);
-    if (!buf || n + 1 > size) return (DWORD)(n + 1);  // (too small: the size needed, nothing copied)
-    memcpy(buf, v, n + 1);
-    return (DWORD)n;
-}
-static inline BOOL SetEnvironmentVariableA(LPCSTR name, LPCSTR value) {
-    return (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
-}
-static inline int _putenv_s(const char *name, const char *value) {  // (CRT: "" removes it)
-    return (value && *value ? setenv(name, value, 1) : unsetenv(name)) ? errno : 0;
-}
+// (neon #6) environment: mutex-backed overlay store in sora_win_linux.c (never mutates glibc environ at runtime,
+// eliminating UAF/SIGSEGV races with concurrent getenv() calls on worker / Vulkan / SDL3 threads; falls back read-only
+// to getenv() for process startup vars and lives in the exe so it survives sora_mod.so hot reloads).
+#define GetEnvironmentVariableA sw_GetEnvironmentVariableA
+#define SetEnvironmentVariableA sw_SetEnvironmentVariableA
+#define _putenv_s sw_putenv_s
 
 // modules: the exe only (see the top)
 static inline HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : sw_self_module(); }
@@ -231,7 +225,7 @@ static inline int TryAcquireSRWLockShared(SRWLOCK *l) { return pthread_rwlock_tr
 #define InterlockedOr64(p, v) __atomic_fetch_or((p), (v), __ATOMIC_SEQ_CST)
 #define InterlockedExchange64(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)  // (s238 linkpos.c rd_mark)
 #define InterlockedCompareExchange(p, x, c) __extension__({ \
-    __typeof__(*(p)) sw_cmp_ = (c); \
+    __typeof__(0 ? *(p) : *(p)) sw_cmp_ = (c); /* (the ?: result drops volatile: the builtin's expected slot is not volatile) */ \
     __atomic_compare_exchange_n((p), &sw_cmp_, (x), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
     sw_cmp_; })
 

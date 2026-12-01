@@ -25,7 +25,11 @@
 //   his stream over (s290 labfix, sora_net_movers_core.h): it goes back to the place OUR game had it at when his stream began
 //         (our game's own logic left it there: a shrine's entrance elevator at the bottom) and its body is stopped there, then
 //         ours again (lab s290 E3: before, our elevator rose by itself once the friend's leave had been shown); a shrine's
-//         entrance elevator / shutter (each player's own enter / leave scene) is not watched at all (lab key netmoverelev 1: it is).
+//         entrance elevator / shutter (each player's own enter / leave scene) is not watched at all with netmoverelev 0 (default 2 since s310: it is watched, see below).
+//         (s309 elev) The s290 E3 / s291a (d) rise / sink after "back at our place" = the velocity our stop did not set (objs_body_to's
+//         epsilon, fixed by netbodyeps, default 1 since s294; u2lab: 0.000 m/s, 0 m in 10 s, our own leave by Examine after it).
+//         Left: a way back that waits while our Link stands on the elevator's pad never ends while he stays there (no platform,
+//         no "Examine"); netmoverelev 2 (the default since s310) = watched + that elevator put back at once under his feet (nm_back_snap_on).
 #pragma once
 #include "sora_net_movers_core.h"
 
@@ -43,7 +47,8 @@ typedef struct {
     // (s292 coopfix, netmoverstrace) after a let-go: where it goes by itself, NM_TRACE_MS (reads only)
     uint64_t tr_start, tr_next, tr_prev_at; float tr_from[3], tr_prev[3], tr_vmin, tr_vmax; const char *tr_why; bool tr_woke_said;
 } NmTrk;
-static int g_net_mover_elev;  // (s290 labfix) live "set netmoverelev 1" (lab): a shrine's entrance elevator / shutter watched again
+static int g_net_mover_elev = 2;  // default 2 since s310 (lab R2 PASS; "set netmoverelev 0" = as before s310). (s290 labfix) live "set netmoverelev 1": a shrine's entrance elevator / shutter watched again;
+                              // (s309 elev) 2 = watched + an entrance elevator is put back at once under our Link (nm_back_snap_on)
 static int g_net_mover_trace;  // (s292 coopfix) live "set netmoverstrace 1" (lab): a mover let go is traced 10 s (s291a (d): the elevator sank)
 #define NM_TRACE_MS 10000      // (s292) traced this long after a let-go
 #define NM_TRACE_EVERY_MS 250  // ... one line this often
@@ -51,7 +56,7 @@ static struct {
     NmTrk t[NM_TRACK];
     uint64_t rescan_at;
     struct { uint32_t tx_rec, rx_rec, rx_ours, rx_unknown, driven, link_skip, ride_steps, near_steps, near_held, as_played, as_failed, full, rewatched,
-             back, back_done, back_stop, back_wait, back_own, scene_skip; } st;  // (s290 labfix: the way back, the scene-driven ones left out)
+             back, back_done, back_stop, back_wait, back_own, scene_skip, back_snap; } st;  // (s290 labfix: the way back, the scene-driven ones left out)
 } NMV;
 
 static NmTrk *nm_trk_of(uint32_t h) {
@@ -186,16 +191,38 @@ static void nm_recv(int k, const NetObjRec *r, uint64_t now) {
 // steady speed that stops at its other end, its AS changing). One line per NM_TRACE_EVERY_MS: place, metres from the let-go,
 // speed and up / down speed since the line before, its state byte (+0x64: 1 awake; 3 being deleted), AS, ours (moving by
 // itself) / his, our Link's distance; one line at the end (fastest / slowest).
+// (s293 elev, netmoverstrace only) its body's linear velocity now: the motion accessor's (body +0xb8) getter, vt+0x58 =
+// 0x71012e22f8 (reads the motion's +0xe0, the value the setters compare with; sora_net_bodyeps_core.h). false = not read
+static bool nm_body_vel(const NmTrk *t, float v[3]) {
+    v[0] = v[1] = v[2] = 0;
+    if (!no_has_body(t->actor) || !NOB.api || !SW_HAS(NOB.api, vcall) || !NOB.api->in_frame()) return false;
+    uint64_t acc = no_rd64(no_rd64(t->actor + 0x190) + 0xb8);
+    if (!NO_VALID(acc) || !NO_IN_IMAGE(no_rd64(acc))) return false;
+    float out[4] = {0};
+    SwArgs x;
+    memset(&x, 0, sizeof x);
+    x.x[1] = 0, x.nx = 2, x.x_scratch = 2, x.scratch = 16, x.out = out, x.out_len = 16;  // (x1 = a Vector3f in the scratch)
+    SwRet r;
+    if (!NOB.api->vcall(NULL, acc, NBE_SLOT_LINVEL_GET, &x, &r)) return false;
+    memcpy(v, out, sizeof(float) * 3);
+    return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
+}
+static const char *nm_vel_txt(const NmTrk *t, char *b, size_t n) {
+    float v[3];
+    if (nm_body_vel(t, v)) snprintf(b, n, ", body velocity %.3f %.3f %.3f m/s", v[0], v[1], v[2]);
+    else snprintf(b, n, ", body velocity not read");
+    return b;
+}
 static void nm_trace_start(NmTrk *t, const char *why, const float L[3], uint64_t now) {
     float m[12];
     if (!g_net_mover_trace || !no_mtx(t->actor, m)) return;
     t->tr_start = now ? now : 1, t->tr_next = now + NM_TRACE_EVERY_MS, t->tr_prev_at = now, t->tr_why = why;
     t->tr_from[0] = t->tr_prev[0] = m[3], t->tr_from[1] = t->tr_prev[1] = m[7], t->tr_from[2] = t->tr_prev[2] = m[11];
     t->tr_vmin = 1e30f, t->tr_vmax = 0;
-    char as[NET_OBJS_AS];
-    LOG("[net] movers trace: %s %#x let go (%s) at %.2f %.2f %.2f, state %u, AS %s, our place of it %.2f %.2f %.2f, our Link %.1f m: traced %d s\n",
+    char as[NET_OBJS_AS], vb[64];
+    LOG("[net] movers trace: %s %#x let go (%s) at %.2f %.2f %.2f, state %u, AS %s, our place of it %.2f %.2f %.2f, our Link %.1f m%s, netbodyeps %d: traced %d s\n",
         t->name, t->h, why, m[3], m[7], m[11], (unsigned)no_rd8(t->actor + 0x64), no_playing(t->actor, as)[0] ? as : "-", t->back.own[3], t->back.own[7],
-        t->back.own[11], L ? no_d3(L, (const float[3]){m[3], m[7], m[11]}) : -1.0f, NM_TRACE_MS / 1000);
+        t->back.own[11], L ? no_d3(L, (const float[3]){m[3], m[7], m[11]}) : -1.0f, nm_vel_txt(t, vb, sizeof vb), g_net_body_eps, NM_TRACE_MS / 1000);
 }
 static void nm_trace_frame(NmTrk *t, const float L[3], uint64_t now) {
     if (!t->tr_start) return;
@@ -213,11 +240,12 @@ static void nm_trace_frame(NmTrk *t, const float L[3], uint64_t now) {
     float v = dt > 0 ? no_d3(p, t->tr_prev) / dt : 0, vy = dt > 0 ? (p[1] - t->tr_prev[1]) / dt : 0;
     if (dt > 0 && v < t->tr_vmin) t->tr_vmin = v;
     if (v > t->tr_vmax) t->tr_vmax = v;
-    char as[NET_OBJS_AS];
-    LOG("[net] movers trace: %s %#x +%.2f s: at %.2f %.2f %.2f, %.2f m from the let-go (dy %+.2f), %.2f m/s (up %+.2f m/s), state %u, AS %s, %s, our Link %.1f m\n",
+    char as[NET_OBJS_AS], vb[64];
+    LOG("[net] movers trace: %s %#x +%.2f s: at %.2f %.2f %.2f, %.2f m from the let-go (dy %+.2f), %.2f m/s (up %+.2f m/s), state %u, AS %s, %s, our Link %.1f m%s\n",
         t->name, t->h, (double)(now - t->tr_start) / 1000.0, p[0], p[1], p[2], no_d3(p, t->tr_from), p[1] - t->tr_from[1], v, vy,
         (unsigned)no_rd8(t->actor + 0x64), no_playing(t->actor, as)[0] ? as : "-",
-        t->his_at ? "his: shown" : t->back.on ? "on its way back" : t->said_ours ? "ours: moves by itself" : "still", L ? no_d3(L, p) : -1.0f);
+        t->his_at ? "his: shown" : t->back.on ? "on its way back" : t->said_ours ? "ours: moves by itself" : "still", L ? no_d3(L, p) : -1.0f,
+        nm_vel_txt(t, vb, sizeof vb));
     memcpy(t->tr_prev, p, sizeof t->tr_prev), t->tr_prev_at = now;
     if (!end) return;
     LOG("[net] movers trace: %s %#x over after %d s (%s): %.2f m from the let-go (dy %+.2f), fastest %.2f m/s, slowest %.2f m/s\n", t->name, t->h,
@@ -233,7 +261,7 @@ static void nm_trace_wake(NmTrk *t, unsigned was) {
 
 // (s290 labfix) its body stopped where it is: objs_body_to to the place it is at = velocity 0 (the one his moves left)
 static void nm_stop_body(NmTrk *t, const float cur[12]) {
-    if (no_has_body(t->actor)) no_call(NOB.body_to, no_rd64(t->actor + 0x190), cur);
+    if (no_has_body(t->actor)) no_body_to(no_rd64(t->actor + 0x190), cur, true);
 }
 // (s290 labfix) one frame of the way back to our own place of it (sora_net_movers_core.h nm_back_step), the calls his moves use
 static void nm_back_frame(NmTrk *t, const float L[3], uint64_t now) {
@@ -246,10 +274,15 @@ static void nm_back_frame(NmTrk *t, const float L[3], uint64_t now) {
     t->o.theirs_ms = now;  // (its way back is not ours to send: a friend would show it)
     bool big = nm_big(t->name), at_cur = L && nm_link_at(L, cur, big), at_own = L && nm_link_at(L, t->back.own, big);
     bool nearby = !L || nm_link_near(L, cur, t->back.own);
-    bool waited = t->back.waiting;
-    int w = nm_back_step(&t->back, cur, at_cur, at_own, nearby, now, out);
+    bool waited = t->back.waiting, snapped = t->back.snapped;
+    int w = nm_back_step2(&t->back, cur, at_cur, at_own, nearby, nm_back_snap_on(g_net_mover_elev, t->name), now, out);  // (s309: snap = netmoverelev 2)
     if (w == NMB_NONE) return;
-    if (waited && !t->back.waiting && g_net_movers_log)  // (s292 coopfix: the end of a wait said too, s291a (d) had none)
+    if (!snapped && t->back.snapped) {  // (s309 elev: once per way back)
+        NMV.st.back_snap++;
+        if (g_net_movers_log)
+            LOG("[net] movers: %s %#x: our Link stands on its pad (where it goes back to): put back there at once from %.1f %.1f %.1f (%.1f m off), under his feet (netmoverelev 2)\n",
+                t->name, t->h, cur[3], cur[7], cur[11], nm_back_off(cur, t->back.own));
+    } else if (waited && !t->back.waiting && g_net_movers_log)  // (s292 coopfix: the end of a wait said too, s291a (d) had none)
         LOG("[net] movers: %s %#x: our Link left where it goes back to: on its way back again from %.1f %.1f %.1f (%.1f m off)\n", t->name, t->h,
             cur[3], cur[7], cur[11], nm_back_off(cur, t->back.own));
     if (w == NMB_OWN) {  // (its own logic moves it away from our place: let go, nothing written)
@@ -268,7 +301,7 @@ static void nm_back_frame(NmTrk *t, const float L[3], uint64_t now) {
     }
     if (no_rd8(t->actor + 0x64) != 1) {  // (asleep: its body takes nothing; as his moves)
         unsigned was = no_rd8(t->actor + 0x64);
-        no_call(NOB.wake, t->actor, NULL);
+        if (!no_wake(t->actor, "movers: its way back")) return;  // (s293 lootcrash: not now = the next frame)
         t->unit = no_rd64(t->actor + 0x68);
         nm_trace_wake(t, was);
     }
@@ -284,7 +317,7 @@ static void nm_back_frame(NmTrk *t, const float L[3], uint64_t now) {
         return;
     }
     uint64_t body = no_has_body(t->actor) ? no_rd64(t->actor + 0x190) : 0;
-    if (body) no_call(NOB.body_to, body, out);
+    if (body) no_body_to(body, out, true);
     if (w == NMB_BOTH || !body) no_call(NOB.set_mtx, t->actor, out);
 }
 
@@ -343,7 +376,7 @@ static void nm_drive(const float L[3], uint64_t now) {
         t->said_link = false;
         if (no_rd8(t->actor + 0x64) != 1) {  // (asleep: its body takes nothing; woken, it goes to another proc unit: watched there, PR)
             unsigned was = no_rd8(t->actor + 0x64);
-            no_call(NOB.wake, t->actor, NULL);
+            if (!no_wake(t->actor, "movers: his moves")) continue;  // (s293 lootcrash: not now = the next frame)
             t->unit = no_rd64(t->actor + 0x68);
             nm_trace_wake(t, was);
         }
@@ -351,13 +384,13 @@ static void nm_drive(const float L[3], uint64_t now) {
         if (link_at) {  // (netmoverride 1: slowly, through its body only: it carries our Link, never jumps under him)
             float step[12];
             nm_step(cur, want, NM_RIDE_STEP, NM_RIDE_RAD, step);
-            if (body) no_call(NOB.body_to, body, step);
+            if (body) no_body_to(body, step, true);
             else no_call(NOB.set_mtx, t->actor, step);  // (no body: nothing to stand on, only drawn)
             NMV.st.ride_steps++;
         } else if (L && nm_link_near(L, cur, want)) {  // (our Link within 30 m: it never jumps, it steps there; GUESS: both calls as below)
             float step[12];
             bool held = nm_step(cur, want, NM_NEAR_STEP, NM_NEAR_RAD, step);
-            if (body) no_call(NOB.body_to, body, step);
+            if (body) no_body_to(body, step, true);
             no_call(NOB.set_mtx, t->actor, step);
             NMV.st.near_steps++, NMV.st.near_held += held;
             if (g_net_movers_log && held && !t->said_near)
@@ -365,7 +398,7 @@ static void nm_drive(const float L[3], uint64_t now) {
                     t->name, t->h, no_who(t->his_player), no_d3((const float[3]){cur[3], cur[7], cur[11]}, (const float[3]){want[3], want[7], want[11]}));
             if (held) t->said_near = true;  // (one line while his are shown: the counts in netobjsdiag)
         } else {
-            if (body) no_call(NOB.body_to, body, want);
+            if (body) no_body_to(body, want, true);
             no_call(NOB.set_mtx, t->actor, want);  // (PR: both, every frame)
             NMV.st.driven++;
         }
@@ -397,6 +430,16 @@ static void nm_forget(void) {
 
 // (s290 labfix) live "set netmoverelev 0|1" (lab; sora_net.h net_live_set, before net_objs_live_set)
 static bool nm_live_set(const char *key, int v) {
+    if (NO_KEYIS(key, "netbodyeps")) {  // (s293 elev; sora_net_bodyeps_core.h)
+        int nv = nbe_key(v);
+        if (g_net_body_eps == nv) return true;
+        g_net_body_eps = nv;
+        LOG("[net] objs: netbodyeps %d: %s\n", nv,
+            nv == NBE_ALL      ? "every objs_body_to call of ours (netmovers + netobjs) passes the game's epsilon (FLT_EPSILON): a stop is always taken"
+            : nv == NBE_MOVERS ? "netmovers' objs_body_to calls pass the game's epsilon (FLT_EPSILON): a stop is always taken; netobjs' as before"
+                               : "objs_body_to calls leave s0 as it is (as before: a small velocity change may not be taken)");
+        return true;
+    }
     if (NO_KEYIS(key, "netmoverstrace")) {  // (s292 coopfix, lab: reads + lines only)
         if (g_net_mover_trace == (v != 0)) return true;
         g_net_mover_trace = v != 0;
@@ -405,11 +448,14 @@ static bool nm_live_set(const char *key, int v) {
         return true;
     }
     if (!NO_KEYIS(key, "netmoverelev")) return false;
-    if (g_net_mover_elev == (v != 0)) return true;
-    g_net_mover_elev = v != 0;
-    LOG("[net] movers: netmoverelev %d: %s\n", g_net_mover_elev, g_net_mover_elev
+    int ev = v == 2 ? 2 : v != 0;  // (s309 elev: 2 = 1 + the snap; any other non-zero = 1 as before)
+    if (g_net_mover_elev == ev) return true;
+    g_net_mover_elev = ev;
+    LOG("[net] movers: netmoverelev %d: %s\n", g_net_mover_elev, g_net_mover_elev == 2
+        ? "a shrine's entrance elevator / shutter is watched again, and an entrance elevator whose way back would wait for our Link on its pad is put back there at once, under his feet (s309 lab)"
+        : g_net_mover_elev
         ? "a shrine's entrance elevator / shutter is watched again (lab: each player's own enter / leave scene shows in the other's world)"
-        : "a shrine's entrance elevator / shutter is left to each game (default: each player's own enter / leave scene)");
+        : "a shrine's entrance elevator / shutter is left to each game (each player's own enter / leave scene; the default was 0 until s310)");
     return true;
 }
 
@@ -419,11 +465,11 @@ static void nm_diag(const float L[3]) {
     LOG("[net] movers: %s, ride %d; watched %d (%d his, %d ours; %u not watched: full; %u re-watched after a wake); sent %u records; "
         "received %u (%u ours kept, %u not watched here); shown %u frames at once, %u held back (our Link at it), %u slow steps (netmoverride 1), "
         "%u near steps (%u slowed: would have jumped); AS played %u, not %u%s; his over: %u went back to our place (%u there, %u stopped where "
-        "they were, %u let go: their own logic moved them, %u waited for our Link), %u sightings of a shrine entrance elevator / shutter not watched (netmoverelev %d)\n",
+        "they were, %u let go: their own logic moved them, %u waited for our Link, %u put back under our Link), %u sightings of a shrine entrance elevator / shutter not watched (netmoverelev %d), netbodyeps %d\n",
         g_net_movers ? (NOB.movers_ok ? "on" : "on but OFF here (see the next line)") : "OFF", g_net_mover_ride, n, his, ours, NMV.st.full,
         NMV.st.rewatched, NMV.st.tx_rec, NMV.st.rx_rec, NMV.st.rx_ours, NMV.st.rx_unknown, NMV.st.driven, NMV.st.link_skip, NMV.st.ride_steps,
         NMV.st.near_steps, NMV.st.near_held, NMV.st.as_played, NMV.st.as_failed, NOB.movers_ok && !NOB.as_ok ? " (no AS rows: his AS not played)" : "",
-        NMV.st.back, NMV.st.back_done, NMV.st.back_stop, NMV.st.back_own, NMV.st.back_wait, NMV.st.scene_skip, g_net_mover_elev);
+        NMV.st.back, NMV.st.back_done, NMV.st.back_stop, NMV.st.back_own, NMV.st.back_wait, NMV.st.back_snap, NMV.st.scene_skip, g_net_mover_elev, g_net_body_eps);
     if (g_net_movers && !NOB.movers_ok) LOG("[net] movers: %s\n", no_rows_txt("movers"));
     bool said[NM_TRACK] = {0};  // (the lab: the 8 nearest, to compare both games' lines by HashId)
     for (int k = 0; k < 8 && L; k++) {

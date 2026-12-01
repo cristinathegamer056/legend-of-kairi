@@ -33,9 +33,29 @@ function demoState() {
     upd: { path: "", ok: false, msg: "" }, disk: { free: 200, need: 40, ok: true }, phases, frac: status === "setup" ? 0 : run,
     elapsed: Math.max(0, t - 3) * 36, eta: status === "running" ? Math.round((1 - run) * 900) : null, build_id: "demo",
     error: status === "failed" ? "Some files did not come out right; press Install again to rebuild them. (2 file(s): fx/kh2_fx.bin, sora_model.bin)" : "",
-    launchers: status === "done" ? { solo: true } : {}, seq: 0, lines: [], sw_version: "0.6.0-alpha.6" };
+    launchers: status === "done" ? { solo: true, multi: true } : {}, seq: 0, lines: [], sw_version: "0.6.0-alpha.6",
+    friends: { n: demoFriends.peers.length, key: !!demoFriends.key },
+    multiplayer: new URLSearchParams(location.search).get("demo_sp") !== "1" };   // (s293 twopkg) DEV only: &demo_sp=1 = the single-player download
+}
+// (s292, s304-7) the Invite friends box in the demo: fake answers (no server call)
+const demoFriends = new URLSearchParams(location.search).get("demo_fill") === "1" ?   // DEV only: &demo_fill=1 = example values
+  { peers: ["alex-pc:7790", "100.64.1.2:7790"], key: new URLSearchParams(location.search).get("demo_key") || "kairi-demo-k3y5-x7pq", name: "Tyler", port: 7790 } : { peers: [], key: "", name: "", port: 7790 };
+function demoApi(path, body) {
+  if (path === "/api/friends" && body === undefined)
+    return { peers: demoFriends.peers, key: demoFriends.key, name: demoFriends.name, default_name: "Tyler", port: demoFriends.port, default_port: 7790,
+             port_min: 1024, port_max: 65535, name_max: 15, mine: { tailscale: ["100.88.12.34"], ts_name: "tyler-pc.tail1234.ts.net", lan: ["192.168.1.20"] },
+             launcher: "", max: 3, key_min: 12, key_max: 64, version: "0.0.0-demo" };
+  if (path === "/api/friends/key") return { key: "kairi-demo-k3y5-x7pq" };
+  if (path === "/api/friends") {
+    const peers = String(body.text || "").split(/[\s,;]+/).filter(Boolean).map((a) => /:\d+$/.test(a) ? a : a + ":7790");
+    demoFriends.peers = peers; demoFriends.key = String(body.key || "").trim();
+    demoFriends.name = String(body.name || "").trim(); demoFriends.port = +(body.port || 7790) || 7790;
+    return { ok: true, peers, key: demoFriends.key, name: demoFriends.name, port: demoFriends.port, written: "", later: true };
+  }
+  return null;
 }
 async function api(path, body) {
+  if (DEMO && path.startsWith("/api/friends")) return demoApi(path, body);
   if (DEMO && path === "/api/install") { DEMO_T0 = performance.now() - Math.max(3, Math.min(27, DEMO_FROM)) * 1000; return {}; }
   if (DEMO && path !== "/api/open") {   // (s185) the Open buttons are real in the demo too; Play / desktop shortcut fake success ({})
     if (!path.startsWith("/api/state")) return {};
@@ -95,7 +115,7 @@ const mmss = (s) => { s = Math.max(0, Math.round(s)); const m = Math.floor(s / 6
 function render() {
   if (!S) return;
   $("ver").textContent = "Version " + S.version;
-  for (const id of ["s-setup", "s-run", "s-credits"]) $(id).hidden = id !== "s-" + view;
+  for (const id of ["s-setup", "s-run", "s-credits", "s-friends"]) $(id).hidden = id !== "s-" + view;
   if (shownView !== view) {     // (s184) a short fade/slide into the new screen (CSS transform + opacity only, once per change)
     if (shownView !== null && !still) {   // (s185) forward = in from the right, back (to the setup screen) = in from the left
       const el = $("s-" + view); el.classList.remove("enter", "fwd", "back"); void el.offsetWidth; el.classList.add("enter", view === "setup" ? "back" : "fwd");
@@ -149,6 +169,16 @@ function renderSetup() {
     su.classList.add(U.ok ? "ok" : "bad");
   }
   $("b-updclear").hidden = !U.path;
+  $("sect-mp").hidden = $("r-mp").hidden = !S.multiplayer;   // (s293 twopkg) the single-player download has no Invite friends box
+  const fr = S.friends || { n: 0, key: false }, vm = $("v-mp"), sm = $("st-mp");   // (s292) Invite friends
+  const mpOk = fr.n > 0 && fr.key, wasM = vm.classList.contains("ok");
+  vm.classList.remove("ok", "bad"); sm.classList.remove("ok", "bad");
+  F("found", vm, !wasM, mpOk);
+  vm.textContent = mpOk ? (fr.n === 1 ? "1 friend" : fr.n + " friends") : fr.n || fr.key ? "Not finished" : "Set up...";
+  if (mpOk) vm.classList.add("ok");
+  sm.textContent = mpOk ? `\u2713 ${fr.n === 1 ? "1 friend" : fr.n + " friends"}, room key set.` : fr.n ? "Your friends are in; the room key is missing." :
+    fr.key ? "The room key is set; your friends' addresses are missing." : "Not set up yet. Solo play needs none of this.";
+  if (mpOk) sm.classList.add("ok");
   const d = S.disk, st = $("st-go");
   st.classList.remove("ok", "bad");
   st.textContent = d.free === null ? "" : `Needs about ${d.need} GB free on that drive while it works (${d.free} GB free now).`;
@@ -252,11 +282,14 @@ function renderRun() {
   $("s-run").classList.toggle("card-on", cardOn && !$("card").hidden);
   $("play").hidden = !cardOn;
   $("b-folder").hidden = !(s === "done" && L.solo);
+  $("b-invite").hidden = !(s === "done" && L.multi && S.multiplayer && !S.melty);   // (s292; s293 twopkg: the multiplayer download only)
+  $("play-mp").hidden = !S.multiplayer; $("play-sp").hidden = !!S.multiplayer || !!S.melty;
   const bs = $("b-shortcut");
   bs.hidden = !(s === "done" && L.solo);
   if (s !== "done" && bs.disabled) { bs.disabled = false; bs.textContent = "Add a desktop shortcut"; }   // a new install: offer it again
   if (s === "done" && L.solo) {
-    $("play-note").textContent = `They are in ${S.root} .` + (L.peers_set ? " Your friend's address is already set." : "");
+    const fr = S.friends || {};
+    $("play-note").textContent = `They are in ${S.root} .` + (fr.n && fr.key ? ` Multiplayer: ${fr.n === 1 ? "1 friend" : fr.n + " friends"} and the room key are set.` : "");
   }
   $("err").hidden = !S.error;
   $("err").textContent = S.error;
@@ -284,6 +317,8 @@ $("r-go").onclick = async () => {
   view = "run"; $("log").textContent = ""; poll1();
 };
 $("r-credits").onclick = () => { view = "credits"; loadCredits(); render(); };
+$("r-mp").onclick = () => openFriends("setup");
+$("b-invite").onclick = () => openFriends("run");
 $("b-cback").onclick = () => { view = "setup"; render(); };
 $("b-back").onclick = () => { view = "setup"; render(); };
 $("b-cancel").onclick = async () => { if (confirm(`Stop the ${S && S.mode === "update" ? "update" : "install"}? It carries on where it stopped next time.`)) { await api("/api/cancel", {}); poll1(); } };
@@ -308,6 +343,123 @@ document.querySelectorAll(".rows .row").forEach((r) => {
   r.addEventListener("focus", sel);
 });
 window.addEventListener("beforeunload", (e) => { if (S && !S.melty && ["running", "verifying"].includes(S.status)) { e.preventDefault(); e.returnValue = ""; } });   // (s213) Melty's: closing never stops it
+
+// ------------------------------------------------------------------ (s292, s304-7) Invite friends: name, MagicDNS / IPv4 peers,
+// room key, and optional port for Play Legend of Kairi Multiplayer.bat. installer.py checks and writes them (friends_save).
+let friendsFrom = "setup", FR = null;
+function activePort(f) {
+  const raw = ($("f-port") && $("f-port").value || "").trim();
+  const n = /^\d{1,5}$/.test(raw) ? +raw : 0;
+  return n >= 1024 && n <= 65535 ? n : ((f && f.port) || 7790);
+}
+function inviteAddrText(mine, port) {
+  const ts = (mine && mine.tailscale) || [], tsName = (mine && mine.ts_name) || "", lan = (mine && mine.lan) || [];
+  const suf = port !== 7790 ? ":" + port : "";
+  if (tsName && ts.length) return `${tsName}${suf} (${ts[0]}${suf})`;
+  if (tsName) return `${tsName}${suf}`;
+  if (ts.length) return `${ts[0]}${suf}`;
+  if (lan.length) return `${lan[0]}${suf} (home network only)`;
+  return "(install Tailscale first)";
+}
+function inviteCopyText(f, port) {
+  return `Legend of Kairi ${(f && f.version) || ""} (Multiplayer)\nMy Tailscale: ${inviteAddrText(f && f.mine, port)}\nPort: ${port} (UDP)`;
+}
+function friendLine(f) {
+  const ts = (f.mine && f.mine.tailscale) || [], tsName = (f.mine && f.mine.ts_name) || "", lan = (f.mine && f.mine.lan) || [];
+  const port = activePort(f), suf = port !== 7790 ? ":" + port : "", box = $("f-mine");
+  if ($("f-adv-sum")) $("f-adv-sum").textContent = `Advanced (Port: ${port})`;
+  box.textContent = "";
+  const add = (k, v, cls) => {
+    const d = document.createElement("div"), a = document.createElement("span"), b = document.createElement("span");
+    d.className = "mrow " + (cls || ""); a.className = "mk"; a.textContent = k; b.className = "mv"; b.textContent = v;
+    d.append(a, b); box.appendChild(d);
+  };
+  if (tsName) add("Your Tailscale name", tsName + suf, "ts");
+  if (ts.length) ts.forEach((ip) => add("Your Tailscale address", ip + suf, "ts"));
+  if (!tsName && !ts.length) add("Your Tailscale address", "Tailscale was not found on this PC. Install Tailscale (tailscale.com) and sign in so your friends can reach you.", "none");
+  lan.slice(0, 2).forEach((ip) => add("Same Wi-Fi / home network", ip + ":" + port));
+  add("Port", port + " (UDP)");
+  add("Release", f.version || "");
+}
+async function openFriends(from) {
+  friendsFrom = from; view = "friends"; render();
+  $("f-err").hidden = true; $("f-ok").textContent = "";
+  // (s292 review L1) Save stays off until the box has the launcher's values: empty fields after a failed load would clear it
+  FR = null; $("b-fsave").disabled = true;
+  let f = null;
+  try { f = await api("/api/friends"); } catch (e) { f = null; }
+  if (!f || f.error) { $("f-err").hidden = false; $("f-err").textContent = (f && f.error) || "The installer did not answer."; return; }
+  FR = f; $("b-fsave").disabled = false;
+  const defPort = f.default_port || 7790;
+  $("f-name").value = f.name || "";
+  $("f-name").placeholder = f.default_name ? `${f.default_name} (your PC user name)` : "(your PC user name)";
+  $("f-peers").value = (f.peers || []).map((a) => a.endsWith(":" + defPort) ? a.slice(0, -(":" + defPort).length) : a).join("\n");
+  $("f-key").value = f.key || "";
+  $("f-port").value = f.port && f.port !== defPort ? String(f.port) : "";
+  $("f-adv").open = !!(f.port && f.port !== defPort);
+  friendLine(f); keyWarn();
+  $("f-peers").focus();
+}
+// (s292 keywarn; s293 mpsec5 "Require 12+ typed") a key under key_min (12) is said while typing; Save refuses it (installer.py,
+// gameside.check_key) and so does the game. 12+ characters: nothing to say
+function keyWarn() {
+  const n = $("f-key").value.trim().length, w = $("f-warn"), min = Math.max((FR && FR.key_min) || 12, 12);
+  w.hidden = !(n > 0 && n < min); w.textContent = w.hidden ? "" : `Too short: a room key needs ${min} or more characters. Use Make one.`;
+}
+$("f-key").addEventListener("input", () => { $("f-ok").textContent = ""; keyWarn(); });
+$("f-peers").addEventListener("input", () => { $("f-ok").textContent = ""; });
+$("f-name").addEventListener("input", () => { $("f-ok").textContent = ""; });
+$("f-port").addEventListener("input", () => { $("f-ok").textContent = ""; if (FR) friendLine(FR); });
+let mkArmed = 0;   // a key is already there: the first press only asks (no browser dialog), a second press within 6 s replaces it
+$("b-mkkey").onclick = async () => {
+  if ($("f-key").value.trim() && performance.now() - mkArmed > 6000) {
+    mkArmed = performance.now();
+    $("f-ok").textContent = "Press Make one again to replace your room key (your friends then need the new one).";
+    return;
+  }
+  mkArmed = 0;
+  const r = await api("/api/friends/key", {});
+  if (r && r.key) { $("f-key").value = r.key; keyWarn(); $("f-ok").textContent = "A new room key: Save, then copy and send it to your friends separately."; }
+};
+$("b-copykey").onclick = async () => {
+  const key = $("f-key").value.trim();
+  if (!key) { $("f-ok").textContent = "Type a room key or press Make one first."; $("f-key").focus(); return; }
+  let done = false;
+  try { await navigator.clipboard.writeText(key); done = true; } catch (x) { done = false; }
+  $("f-ok").textContent = done ? "Room key copied: send it privately to your friends." : "Room key: " + key;
+};
+$("b-fsave").onclick = async () => {
+  if (!FR) return;    // (s292 review L1) the box did not load: nothing to save over
+  const e = $("f-err"), ok = $("f-ok");
+  e.hidden = true; ok.textContent = "";
+  let r = null;
+  try { r = await api("/api/friends", { text: $("f-peers").value, key: $("f-key").value, name: $("f-name").value, port: $("f-port").value }); } catch (x) { r = { error: "The installer did not answer." }; }
+  if (!r || r.error) {
+    e.hidden = false; e.textContent = (r && r.errors && r.errors.length ? r.errors.join("\n") : (r && r.error)) || "Not saved.";
+    if (r && r.field === "port") $("f-adv").open = true;
+    const focusMap = { key: "f-key", name: "f-name", port: "f-port", peers: "f-peers" };
+    $((r && focusMap[r.field]) || "f-peers").focus();
+    e.scrollIntoView({ block: "nearest" });   // (s305 uicheck) the box scrolls: the error sat half below its edge
+    return;
+  }
+  const defPort = (FR && FR.default_port) || 7790;
+  $("f-key").value = r.key || ""; $("f-name").value = r.name || "";
+  $("f-port").value = r.port && r.port !== defPort ? String(r.port) : "";
+  keyWarn();
+  if (FR) { FR.peers = r.peers; FR.key = r.key; FR.name = r.name || ""; FR.port = r.port || defPort; friendLine(FR); }
+  ok.textContent = r.note ? r.note : !r.peers.length && !r.key && !r.name && (!r.port || r.port === defPort) ? "Cleared." : r.written ? "Saved to Play Legend of Kairi Multiplayer.bat." :
+    "Saved. It will be written into Play Legend of Kairi Multiplayer.bat when the install finishes.";
+  if (S) poll1();
+};
+$("b-fcopy").onclick = async () => {
+  // (neon s304-7, s304-8 #15, user decision #4) ADDRESS + PORT + RELEASE ONLY; room key has its own Copy room key button
+  const f = FR || {}, port = activePort(f);
+  const t = inviteCopyText(f, port);
+  let done = false;
+  try { await navigator.clipboard.writeText(t); done = true; } catch (x) { done = false; }
+  $("f-ok").textContent = done ? "Invite copied (address + port + release only; copy your room key separately)." : t;
+};
+$("b-fback").onclick = () => { view = friendsFrom === "run" ? "run" : "setup"; if (view === "setup") helpSel = "h-mp"; render(); };
 
 let creditsLoaded = false;
 async function loadCredits() {
@@ -852,5 +1004,8 @@ applyCalm(); applyAway();
 setTimeout(() => document.body.classList.remove("intro"), 1500);
 addEventListener("resize", () => { setup(); F("layout"); frame(performance.now()); });
 // (s185) start after feel.js has been loaded too (DOMContentLoaded comes after every script)
-function start() { setup(); if (calm) sparks.length = 0; if (still) frame(performance.now()); else tick(); poll(); }
+function start() {
+  setup(); if (calm) sparks.length = 0; if (still) frame(performance.now()); else tick(); poll();
+  if (DEMO && new URLSearchParams(location.search).get("demo_view") === "friends") setTimeout(() => openFriends("setup"), 200);   // (s292) DEV only (screenshots)
+}
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start); else start();

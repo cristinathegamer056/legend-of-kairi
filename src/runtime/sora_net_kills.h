@@ -40,6 +40,17 @@
 //         again), `set killslog 0|1` (a line per recorded / applied kill and per part); one "[kills]" line in `net diag`.
 //   linkpos_edmg_apply -1 (the exe has SAVAGEWIND_LINK_EDMG off) = logged once, then idle: nothing applied, nothing asked (the
 //   list is still kept and handed to peers that ask).
+// (s292 kills) WHICH Blood Moon clears the list: live `set killsroommoon 0|1` (default 1 since the s292d lab PASS; 0 = this game's own, exactly as before).
+//   Room s292a / s292b: BotW's Blood Moon is per SAVE (WM_BloodyDay / WM_BloodyMoonTimer, recon/s191/S191_WORLD.md), and a room guest
+//   whose hold let its own clock cross midnight played its own one ("[world] Blood Moon played (midnight: new day ...)" on copy2 only,
+//   pc "bloody day 0" at the same midnight): copy2 forgot its list and its enemies walked again while pc kept them dead.
+//   killsroommoon 1 in a room with the room clock (Melty, or a UDP room since s292 mpcore: the same sora_clock.h): a GUEST's list is cleared by the ROOM's count (the room clock's value, which
+//   only the leader's game moves: sora_clock.h ck_room_moons) and NOT by a Blood Moon that played only here: that list stays, so the
+//   enemies its game brought back die again as they load in (the apply scan), as on the leader's. The leader (and every game outside a
+//   room / with the room clock off / before the room's count is known) goes by its own game's count, as before. A change of source
+//   (join, leader <-> guest) adopts the new count without a clear. The room's moon time is "my last moon" for the catch-up ages.
+//   With `set mclockmid 1` (sora_clock.h) a guest does not run its own midnight at all; this key covers the case where it still does.
+//   (s292) the "(again: it was still alive)" line: at most one per enemy per KS_AGAIN_LOG_MS (the rest counted in the next one).
 // Two parts: CORE (pure: the list, the asker / answerer state; host-tested by runtime/test/kills_test.c) and GLUE
 // (#ifdef NET_KILLS_GLUE, included by sora_net.h after the edmg glue: NET, NETED, net_send_to, LOG; tested by net_glue_test.c /
 // net_melty_test.c). Numbers marked GUESS were not measured in game.
@@ -293,6 +304,64 @@ static inline int ks_ans_next(KsAns *s, const KsList *L, uint64_t now, int *i, u
     if (!s->todo) s->active = false;
     return 1;
 }
+// ---- (s292) the Blood Moon that clears the list ----
+enum { KSM_GAME = 0, KSM_ROOM = 1 };
+enum { KSM_CLEAR = 1, KSM_KEEP = 2, KSM_ADOPT = 4, KSM_OWED = 8 };  // (step flags)
+typedef struct { bool known, gknown, owe; int src, cnt, game; } KsMoon;  // owe: the room's Blood Moon cleared, this game's own play of it is due
+typedef struct { int src, cfrom, cto, gfrom, gto; bool first; } KsMoonEv;
+// one read (every KS_MOON_MS): game = this game's Blood Moon count (-1 not known), room = the room's count (-1 none / not known),
+// use_room = killsroommoon. -> flags: CLEAR = the list goes (this game's count went UP while it rules, or the room's count CHANGED (a u8
+// that wraps) while it rules); KEEP = this game played one but the room's count rules and stayed; OWED = this game played the room's
+// one (sora_clock.h's owed Blood Moon, after the room's count cleared the list: nothing more to do); ADOPT = a new source / the first
+// count (ev->first = there was none before). use_room false = exactly the s197 rule (first count adopted, a rise clears, a drop is adopted).
+static inline int ks_moon_step(KsMoon *m, int game, int room, bool use_room, KsMoonEv *ev) {
+    KsMoonEv z = {0, 0, 0, 0, 0, false};
+    bool grose = false;
+    if (game >= 0) {
+        if (m->gknown && game > m->game) grose = true, z.gfrom = m->game, z.gto = game;
+        m->game = game, m->gknown = true;
+    }
+    bool room_rules = use_room && room >= 0;
+    int src = room_rules ? KSM_ROOM : KSM_GAME, cnt = room_rules ? room : game, f = 0;
+    z.src = src;
+    if (cnt >= 0) {
+        if (!m->known || m->src != src) {
+            z.first = !m->known, z.cfrom = m->cnt, z.cto = cnt, f |= KSM_ADOPT;
+            m->known = true, m->src = src, m->cnt = cnt, m->owe = false;
+        } else if (cnt != m->cnt) {
+            bool moon = src == KSM_ROOM || cnt > m->cnt;
+            z.cfrom = m->cnt, z.cto = cnt, m->cnt = cnt;
+            if (moon) f |= KSM_CLEAR, m->owe = src == KSM_ROOM && !grose;  // (a rise in the same read = that same moon, played already)
+        }
+    }
+    if (!room_rules) m->owe = false;
+    else if (grose && !(f & KSM_CLEAR)) {
+        if (m->owe) m->owe = false, f |= KSM_OWED;
+        else f |= KSM_KEEP;
+    }
+    if (ev) *ev = z;
+    return f;
+}
+
+// ---- (s292) the "still alive: applied again" line, per enemy at most once per KS_AGAIN_LOG_MS ----
+#define KS_AGAIN_N 16
+#define KS_AGAIN_LOG_MS 30000
+typedef struct { uint32_t hid[KS_AGAIN_N]; uint64_t t[KS_AGAIN_N]; uint32_t quiet[KS_AGAIN_N]; } KsAgain;
+// true = log this one now (*quiet = the re-applies of that enemy not logged since its last line); false = counted, quiet
+static inline bool ks_again_ok(KsAgain *a, uint32_t hid, uint64_t now, uint32_t *quiet) {
+    int slot = -1, old = 0;
+    for (int i = 0; i < KS_AGAIN_N; i++) {
+        if (a->hid[i] == hid && hid) { slot = i; break; }
+        if (!a->hid[i] ? a->hid[old] != 0 : a->hid[old] && a->t[i] < a->t[old]) old = i;  // (a free slot first, else the oldest line)
+    }
+    bool first = slot < 0;
+    if (first) slot = old, a->hid[slot] = hid, a->t[slot] = 0, a->quiet[slot] = 0;
+    if (!first && now >= a->t[slot] && now - a->t[slot] < KS_AGAIN_LOG_MS) { a->quiet[slot]++; return false; }
+    if (quiet) *quiet = a->quiet[slot];
+    a->quiet[slot] = 0, a->t[slot] = now ? now : 1;
+    return true;
+}
+
 static inline uint32_t ks_nonce(uint64_t now, uint32_t ctr) {
     uint32_t x = (uint32_t)(now * 2654435761u) ^ (ctr * 0x85EBCA6Bu) ^ (uint32_t)(now >> 32);
     x ^= x >> 16, x *= 0x7feb352du, x ^= x >> 15;
@@ -300,12 +369,14 @@ static inline uint32_t ks_nonce(uint64_t now, uint32_t ctr) {
 }
 
 #ifdef NET_KILLS_GLUE
+#include "sora_net_farkill.h"  // (s293 farkill: the live key farkill + the exe ask; its tick / key / diag run from here)
 // ===================== GLUE (needs NET, NETED (net_edmg_bind / apply / reset), net_send_to, LOG from sora_net.h) =====================
 // live "set killsync 0|1" (0: nothing recorded, asked, answered or applied; the wire as before). Starting ON needs nothing more than
 // what `set killsync 1` sets up: NETK.idle false and joined[] zero are NETK's zero state (a fresh / hot-reloaded DLL),
 // and net_kills_reset (every net 0 -> 1) zeroes joined[] again.
 static bool g_net_kills = NET_KILLS_DEFAULT;
 static bool g_net_kills_log;  // live "set killslog 1"
+static bool g_net_kills_room = true; // (s292) live "set killsroommoon 0|1" (default 1 since the s292d lab; 0 = the s197 rule): a room guest's list follows the ROOM's Blood Moon
 
 static struct {
     KsList L;
@@ -323,9 +394,12 @@ static struct {
     int (*loaded)(uint32_t *hids, int max);  // the placed enemies loaded here and alive (sora.c sora_kills_loaded); NULL = no apply
     int (*moons_fn)(void);                   // sora_world_bloodmoon_count (-1 = not known yet); NULL = no Blood Moon clear
     int (*open_fn)(void);                    // (s197 S2) sora_world_open (1 = open world, 0 = not, -1 = not known); NULL = never open
+    int (*room_fn)(void);                    // (s292) sora_clock.h ck_room_moons: the room's count as a guest follows it, -1 none
+    KsMoon mt;                               // (s292) the count that clears the list (KSM_GAME = moons_fn's, as before)
+    KsAgain again;                           // (s292) the "again" line's rate
     struct { uint32_t own, edmg, catchup, full, ask_tx, ask_done, ask_timeout, ask_rx, ans_new, ans_later, part_tx, ans_abort, part_rx, part_dup, part_stale,
              part_bad, part_cap, rx_bad, rx_off, hid_rx, hid_new, hid_old, applied, ap_queued, ap_pending, ap_ignored, scans, clr_moon, clr_load, clr_key,
-             not_open, exe_reset; } st;
+             not_open, exe_reset, clr_room, kept_own, again_quiet; } st;
 } NETK;
 
 static void net_kills_bind(void) {
@@ -338,6 +412,9 @@ static void net_kills_bind(void) {
     NETK.moons_fn = sora_world_bloodmoon_count;
     NETK.open_fn = sora_world_open;
 #endif
+#ifndef SORA_CLOCK_TEST  // (sora_clock.h's game binding, included by sora_net.h before this file)
+    NETK.room_fn = ck_room_moons;
+#endif
 }
 // (s197 S2) this game is in the open world now (the overworld: world::Manager stage type 1); not known = no
 static bool net_kills_open(void) { return NETK.open_fn && NETK.open_fn() == 1; }
@@ -346,7 +423,10 @@ static void net_kills_stop_asks(void) {
     for (int k = 0; k < NET_MAX_PEERS; k++) NETK.ask[k].active = false, NETK.ans[k].active = false;
 }
 // forget the list (and every catch-up in flight: their late parts are stale)
+static void net_kw_credit_all(uint64_t now);  // (s306 killworld, sora_net_killworld.h glue)
+static void net_kw_reset(void);
 static void net_kills_forget(const char *why) {
+    net_kw_credit_all(GetTickCount64());  // (s306 killworld: held world kills land on the list that goes now, never on the next one)
     if (NETK.L.n || NETK.L.full) LOG("[kills] %s: forgot %d kill(s) (%d waiting for their enemy to load here)\n", why, NETK.L.n, NETK.L.nwait);
     else LOG("[kills] %s: the list was empty\n", why);
     ks_clear(&NETK.L);
@@ -366,10 +446,13 @@ static void net_kills_exe_reset(const char *why) {
     LOG("[kills] %s: the exe's waiting remote hits were dropped too (%d, %d of them kills; its \"[linkpos] edmg reset (save loaded)\" line is this)\n", why, n, kills);
 }
 
-// net on (net_set_on): no ask / answer of an earlier session, every slot is new; the list itself stays (it is this world's)
+// net on (net_set_on): no ask / answer of an earlier session, every slot is new; the list stays for solo, clears if leaving a room's moon track
 static void net_kills_reset(uint64_t now) {
+    net_kw_reset();  // (s306 killworld: a held kill of the last session goes)
     net_kills_stop_asks();
     memset(NETK.ask, 0, sizeof NETK.ask), memset(NETK.ans, 0, sizeof NETK.ans), memset(NETK.joined, 0, sizeof NETK.joined);
+    if (NETK.mt.known && NETK.mt.src == KSM_ROOM) net_kills_forget("new room session");
+    NETK.mt.known = false, NETK.moon_seen = false, NETK.moon_t = 0;
     NETK.seq = (uint16_t)(now * 2246822519u >> 11), NETK.rr = 0;
 }
 // (s197) net on (net_set_on, after its "[net] on:" line): ONE line saying whether kill sync runs, so a log shows the compiled
@@ -389,6 +472,8 @@ static int net_kills_note(uint32_t hid, int src, uint64_t applied, int64_t kt) {
         else if (src == KSRC_EDMG) NETK.st.edmg++;
         else NETK.st.catchup++;
         if (g_net_kills_log && src != KSRC_CATCH) LOG("[kills] + hid=%08x (%s): %d on the list\n", hid, KSRC_TXT[src], NETK.L.n);
+        if (src != KSRC_CATCH)
+            EV_LOG("kill", "hid=%08x by=%s src=%s n=%d", hid, src == KSRC_OWN ? "self" : "peer", src == KSRC_OWN ? "own" : "edmg", NETK.L.n);
     } else if (r == KSA_FULL) {
         NETK.st.full++;
         if (!NETK.full_said) NETK.full_said = true, LOG("[kills] the list is full (%d): hid=%08x and later new kills are NOT kept (the old ones stay)\n", KS_CAP, hid);
@@ -420,9 +505,13 @@ static void net_kills_edmg(int k, uint32_t hid, int apply_ret, uint64_t now) {
     if (!net_kills_open() || (k >= 0 && k < NET_MAX_PEERS && NET.slot[k].hidden)) { NETK.st.not_open++; return; }
     net_kills_note(hid, KSRC_EDMG, apply_ret == 1 || apply_ret == 0 ? now : 0, (int64_t)now);
 }
+static void net_kills_edmg_part(uint32_t hid, const char *name, uint64_t now) {
+    if (ks_name_ok(name)) net_kills_edmg(-1, hid, 1, now);
+}
 
 // sora_levels.h: BotW read a game_data.sav (Continue / Load). The exe's pending map was just reset; our list goes too, then we ask.
 static void net_kills_on_load(int slot) {
+    memset(&NETEDC, 0, sizeof NETEDC);
     if (!g_net_kills) return;
     NETK.st.clr_load++;
     char why[64];
@@ -468,35 +557,51 @@ static void net_kills_scan(uint64_t now) {
         if (r == 1) NETK.st.ap_queued++;
         else if (r == 2) NETK.st.ap_pending++;
         else NETK.st.ap_ignored++;
-        if (g_net_kills_log || wait)
+        uint32_t quiet = 0;
+        bool say = wait || (g_net_kills_log && ks_again_ok(&NETK.again, hid, now, &quiet));  // (s292: "again" at most once per enemy per 30 s)
+        if (!say && g_net_kills_log) NETK.st.again_quiet++;
+        char qt[96] = "";
+        if (!wait) snprintf(qt, sizeof qt, " (again: it was still alive%s", quiet ? "; " : ")");
+        if (!wait && quiet) snprintf(qt + strlen(qt), sizeof qt - strlen(qt), "%u more not logged in %d s)", quiet, KS_AGAIN_LOG_MS / 1000);
+        if (say)
             LOG("[kills] hid=%08x (%s) is loaded here and alive: kill applied -> %s%s\n", hid, KSRC_TXT[NETK.L.src[i]],
-                r == 1 ? "queued (it dies at its next damage call)" : r == 2 ? "pending (not in the exe's list any more)" : "ignored (dead / deleting)",
-                wait ? "" : " (again: it was still alive)");
+                r == 1 ? "queued (it dies at its next damage call)" : r == 2 ? "pending (not in the exe's list any more)" : "ignored (dead / deleting)", qt);
     }
 }
 
 // every net_tick (after the receive): the Blood Moon check, new peers, asks + answers out, the apply scan (link_pos NULL = not driven)
 static void net_kills_tick(const float *link_pos, uint64_t now) {
+    net_farkill_tick();  // (s293: key farkill 0 = returns at once; not tied to killsync)
     if (!g_net_kills) return;
     net_kills_bind();
     net_edmg_bind();
     NETK.last_now = now;
     if (NETK.moons_fn && now >= NETK.next_moon) {
         NETK.next_moon = now + KS_MOON_MS;
-        int m = NETK.moons_fn();
-        if (m >= 0) {
-            if (NETK.moons_known && m > NETK.moons) {
-                // (s197 M1) THE place a Blood Moon reaches the kill list: the list goes and "my last moon" = now, together (the moon
-                // time can only be later than the real one, by up to KS_MOON_MS + the count's own delay = the safe side)
-                NETK.st.clr_moon++;
-                char why[64];
-                snprintf(why, sizeof why, "Blood Moon in this game (count %d -> %d)", NETK.moons, m);
-                net_kills_forget(why);
-                NETK.moon_seen = true, NETK.moon_t = now;
-                net_kills_exe_reset(why);  // (s197 S1)
-            }
-            NETK.moons = m, NETK.moons_known = true;  // (the first count seen is adopted: a game start, a hot reload)
+        int m = NETK.moons_fn(), room = g_net_kills_room && NETK.room_fn ? NETK.room_fn() : -1;
+        KsMoonEv ev;
+        int f = ks_moon_step(&NETK.mt, m, room, g_net_kills_room, &ev);  // (s292: killsroommoon 0 = the s197 rule exactly)
+        if (f & KSM_CLEAR) {
+            // (s197 M1) THE place a Blood Moon reaches the kill list: the list goes and "my last moon" = now, together (the moon
+            // time can only be later than the real one, by up to KS_MOON_MS + the count's own delay = the safe side)
+            char why[96];
+            if (ev.src == KSM_ROOM) NETK.st.clr_room++, snprintf(why, sizeof why, "the room's Blood Moon (room count %d -> %d, killsroommoon)", ev.cfrom, ev.cto);
+            else NETK.st.clr_moon++, snprintf(why, sizeof why, "Blood Moon in this game (count %d -> %d)", ev.cfrom, ev.cto);
+            net_kills_forget(why);
+            memset(&NETEDC, 0, sizeof NETEDC);
+            NETK.moon_seen = true, NETK.moon_t = now;
+            net_kills_exe_reset(why);  // (s197 S1)
         }
+        if (f & KSM_KEEP) {
+            NETK.st.kept_own++;
+            LOG("[kills] a Blood Moon played here (this game's count %d -> %d) but the room's count is still %d (killsroommoon: the room's leader "
+                "decides): the list is KEPT (%d kill(s)): the enemies this game brought back die again as they load in\n", ev.gfrom, ev.gto, NETK.mt.cnt, NETK.L.n);
+        }
+        if ((f & KSM_OWED) && g_net_kills_log)
+            LOG("[kills] the room's Blood Moon played here too (this game's count %d -> %d): the list was cleared by the room's count already\n", ev.gfrom, ev.gto);
+        if ((f & KSM_ADOPT) && (!ev.first || ev.src == KSM_ROOM))  // (s292: the first count of this game, as before, says nothing)
+            LOG("[kills] the list now goes with %s (count %d)\n", ev.src == KSM_ROOM ? "the ROOM's Blood Moon (killsroommoon, a room guest)" : "this game's own Blood Moon", ev.cto);
+        NETK.moons = m >= 0 ? m : NETK.moons, NETK.moons_known |= m >= 0;  // (diag only now)
     }
     if (g_net_loop) return;  // (loopback: slot 0 is ourselves, nobody to ask)
     for (int k = 0; k < NET_MAX_PEERS; k++) net_kills_join_check(k, now);
@@ -510,7 +615,7 @@ static void net_kills_tick(const float *link_pos, uint64_t now) {
             NetPeerSlot *sl = &NET.slot[k];
             if (!sl->used) continue;
             KsAsk *a = &NETK.ask[k];
-            int d = ks_ask_step(a, now, NET.melty);
+            int d = ks_ask_step(a, now, net_rel_path());  // (s292: the UDP reliable layer re-asks as slowly as a Melty room)
             if (d == KSD_TIMEOUT) {
                 NETK.st.ask_timeout++;
                 LOG("[kills] peer %d \"%s\" did not answer our ask in %d s (%d of %d part(s), %u ask(s)): an old build? Kept what came (%u kills)\n", k + 1,
@@ -604,8 +709,12 @@ static void net_kills_recv(int k, const uint8_t *buf, int n, uint64_t now) {
     }
 }
 
+#include "sora_net_killworld.h"  // (s306 killworld: its glue; needs net_kills_own, g_net_kills_log, NETES, NETEDC)
+
 // live keys (net_live_set): true = handled
 static bool net_kills_live_set(const char *key, int v) {
+    if (net_farkill_live_set(key, v)) return true;  // (s293)
+    if (net_kw_live_set(key, v)) return true;  // (s306 killworld / killworldms)
     if (!strcmp(key, "killsync")) {
         if (g_net_kills == (v != 0)) return true;
         g_net_kills = v != 0;
@@ -627,11 +736,38 @@ static bool net_kills_live_set(const char *key, int v) {
     } else if (!strcmp(key, "killslog")) {
         g_net_kills_log = v != 0;
         LOG("[kills] log %s\n", g_net_kills_log ? "on" : "off");
+    } else if (!strcmp(key, "killsroommoon")) {  // (s292)
+        if (g_net_kills_room == (v != 0)) return true;
+        g_net_kills_room = v != 0;
+        LOG("[kills] killsroommoon %d: %s\n", (int)g_net_kills_room, g_net_kills_room ? "a room guest's kill list is cleared by the ROOM's Blood Moon (the room clock's count), "
+            "not by one that played only in its own game (that list is kept)" : "every game's own Blood Moon clears its list (as before)");
+    } else if (!strcmp(key, "edmgcarry")) {  // (s292, sora_net_edmg.h: parsed here to keep sora_net.h's key list as it is)
+        int c = v < 0 ? 0 : v > 2 ? 2 : v;
+        if (g_net_edmg_carry == c) return true;
+        g_net_edmg_carry = c;
+        if (!c) memset(&NETEDC, 0, sizeof NETEDC);
+        LOG("[net] edmgcarry %d: %s\n", c, c ? "our hits that did not land yet when an enemy's claim goes to a friend are sent to the room then" : "off (as before)");
+    } else if (!strcmp(key, "edmgsend")) {  // (s292 losthit, sora_net_edmg.h / sora_net_edcarry.h edc_stuck)
+        int c = v < 0 ? 0 : v > 2 ? 2 : v;
+        if (g_net_edmg_send == c) return true;
+        g_net_edmg_send = c;
+        LOG("[net] edmgsend %d: %s%s\n", c, c ? "our hits still in this game's damage queue 750 ms after the hit (no damage call for that enemy here) are sent to the room anyway"
+            : "off (as before)", c && !g_net_edmg_carry ? " (NOTHING yet: it uses the edmgcarry ledger, set edmgcarry 1)" : "");
+    } else if (!strcmp(key, "edmgrpart")) {  // (s303 P2, sora_net_edmg.h)
+        g_net_edmg_rpart = v != 0;
+        LOG("[net] edmgrpart %d\n", g_net_edmg_rpart);
+    } else if (!strcmp(key, "eskilled")) {  // (s292, sora_net_esync.h)
+        if (g_net_eskilled == (v != 0)) return true;
+        g_net_eskilled = v != 0;
+        LOG("[esync] eskilled %d: %s\n", (int)g_net_eskilled, g_net_eskilled ? "an enemy that died in the room (our kill or a friend's, animals too) is never claimed, sent or followed "
+            "again for 300 s" : "dead enemies as before");
     } else return false;
     return true;
 }
 
 static void net_kills_diag(void) {
+    net_farkill_diag();  // (s293: only when the key is on or was)
+    net_kw_diag();  // (s306: only when the key is on or was)
     int asking = 0, ans = 0;
     for (int k = 0; k < NET_MAX_PEERS; k++) asking += NETK.ask[k].active, ans += NETK.ans[k].active;
     char mo[40];
@@ -647,5 +783,8 @@ static void net_kills_diag(void) {
         NETK.st.part_stale, NETK.st.part_bad, NETK.st.part_cap, NETK.st.ask_rx, NETK.st.ans_new, NETK.st.ans_later, NETK.ask_log.quiet, ans, NETK.st.part_tx,
         NETK.st.ans_abort, NETK.st.applied, NETK.st.ap_queued, NETK.st.ap_pending, NETK.st.ap_ignored, NETK.st.scans, NETK.st.clr_moon, NETK.st.clr_load,
         NETK.st.clr_key, NETK.st.exe_reset, NETK.st.rx_bad, NETK.st.rx_off);
+    LOG("[kills] Blood Moon source: %s (count %d%s), room clears %u, kept over a Blood Moon of this game only %u; quiet re-apply lines %u\n",
+        !NETK.mt.known ? "not read yet" : NETK.mt.src == KSM_ROOM ? "the ROOM's (killsroommoon)" : "this game's own", NETK.mt.cnt,
+        g_net_kills_room ? "" : "; set killsroommoon 1 = the room's for a guest", NETK.st.clr_room, NETK.st.kept_own, NETK.st.again_quiet);
 }
 #endif

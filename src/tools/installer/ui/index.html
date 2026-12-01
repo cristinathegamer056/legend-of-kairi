@@ -26,6 +26,8 @@
         <button class="row go" id="r-go" data-help="h-go" disabled><span class="lbl" id="go-lbl">Install Legend of Kairi</span><span class="val" id="v-go"></span></button>
         <button class="row" id="r-upd" data-help="h-upd"><span class="lbl">Update an existing install</span><span class="val" id="v-upd">Choose...</span></button>
         <button class="row" id="r-credits" data-help="h-credits"><span class="lbl">Credits</span><span class="val">View</span></button>
+        <div class="sect" id="sect-mp" hidden>Play together</div>   <!-- (s293 twopkg) the multiplayer download only -->
+        <button class="row" id="r-mp" data-help="h-mp" hidden><span class="lbl">Invite friends</span><span class="val" id="v-mp">Set up...</span></button>
         <p class="note" id="setup-note">Everything the installer writes goes into one folder:<br><span id="root-path" class="path"></span></p>
         <svg class="ptr" id="ptr" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21C5 15.5 2.5 12 2.5 8.2A4.7 4.7 0 0 1 12 6.4a4.7 4.7 0 0 1 9.5 1.8C21.5 12 19 15.5 12 21z"/></svg>
       </div>
@@ -34,8 +36,7 @@
           <p>The folder you unpacked <b>Savage Wind <span class="swv"></span></b> into. Start it once and set up your game
             files first: the installer reads them from there. Still on <b>Savage Wind 0.5.3</b> (Legend of Kairi 0.1.5 - 0.1.10) or
             <b>0.4.1</b> (Legend of Kairi 0.1.4)? Choose that folder: the installer brings it up to <span class="swv"></span> right
-            there and keeps your game files, saves and settings.
-            (This release plays on your own. For co-op, stay on Legend of Kairi 0.1.4 with Savage Wind 0.4.1.)</p>
+            there and keeps your game files, saves and settings.</p>
           <p class="st" id="st-sw"></p>
         </div>
         <div class="hp" id="h-kh2">
@@ -57,6 +58,12 @@
         </div>
         <div class="hp" id="h-credits">
           <p>Who made this, and the free tools it is built with.</p>
+        </div>
+        <div class="hp" id="h-mp">
+          <p>Play with up to <b>3 friends</b> over the internet. Everybody installs <b>Tailscale</b> (free) and joins the same
+            tailnet, runs the very same Legend of Kairi release and uses the same <b>room key</b>. Put in your friends' addresses
+            here: <b>Play Legend of Kairi Multiplayer.bat</b> uses them.</p>
+          <p class="st" id="st-mp"></p>
         </div>
       </div>
     </div>
@@ -80,10 +87,12 @@
     <div class="err" id="err" hidden></div>
     <div class="play" id="play" hidden>
       <h2>Ready to play</h2>
-      <p><b>Legend of Kairi</b> &ndash; plays on your own. Start it with the <b>Legend of Kairi</b> shortcut in the folder below (it
+      <p><b>Legend of Kairi</b> &ndash; start it with the <b>Legend of Kairi</b> shortcut in the folder below (it
         starts Play Legend of Kairi.bat), or press <b>Add a desktop shortcut</b>.</p>
-      <p>This release plays on your own. Co-op with friends is not in it yet: for co-op, use Legend of Kairi 0.1.4 with
-        Savage Wind 0.4.1.</p>
+      <p id="play-mp" hidden>With friends: <b>Legend of Kairi Multiplayer</b> (Play Legend of Kairi Multiplayer.bat). Press <b>Invite friends</b> to put in
+        their Tailscale addresses and a room key.</p>
+      <p id="play-sp" hidden>This download plays on your own. To play with friends, download the <b>multiplayer</b> one of the same
+        release (its name ends in -multiplayer), start its installer and pick this folder under <b>Update an existing install</b>: your saves stay.</p>
       <p class="note" id="play-note"></p>
     </div>
     <div class="actions">
@@ -91,11 +100,51 @@
       <button class="btn" id="b-logs">Open logs</button>
       <button class="btn" id="b-folder" hidden>Open the game folder</button>
       <button class="btn" id="b-shortcut" type="button" hidden>Add a desktop shortcut</button>
+      <button class="btn" id="b-invite" type="button" hidden>Invite friends</button>
       <span class="grow"></span>
       <button class="btn" id="b-back" hidden>Back</button>
       <button class="btn warn" id="b-cancel">Stop</button>
     </div>
     <pre class="log" id="log" hidden></pre>
+  </section>
+
+  <!-- ============================================================ (s292, s304-7) invite friends -->
+  <section class="screen" id="s-friends" hidden>
+    <h1>Invite friends</h1>
+    <p class="lead">Up to 3 friends can play with you. Everybody installs <b>Tailscale</b> (free, tailscale.com) and joins the same
+      tailnet (or you share your PC with them in Tailscale), runs the very same Legend of Kairi release and puts in the same room key.
+      Each of you keeps your own save.</p>
+    <div class="fr">
+      <div class="fcol">
+        <label class="flbl" for="f-name">Your name <span class="fopt">(shown over Sora)</span></label>
+        <input id="f-name" type="text" spellcheck="false" autocomplete="off" maxlength="15" placeholder="(your PC user name)">
+        <p class="fhint">1 to 15 letters, numbers, spaces, dots, dashes or _. Leave blank to use your PC name.</p>
+        <label class="flbl" for="f-peers">Friends' Tailscale names or addresses</label>
+        <textarea id="f-peers" rows="3" spellcheck="false" autocomplete="off" placeholder="tyler-pc&#10;100.101.102.103"></textarea>
+        <p class="fhint">One a line (up to 3): a Tailscale name (like <b>tyler-pc</b> or <b>x.ts.net</b>) or <b>100.x.y.z</b> address. :7790 is added for you.</p>
+        <label class="flbl" for="f-key">Room key</label>
+        <div class="fkey"><input id="f-key" type="text" spellcheck="false" autocomplete="off" maxlength="64" placeholder="the same words for everybody"><button class="btn" id="b-mkkey" type="button">Make one</button><button class="btn" id="b-copykey" type="button">Copy room key</button></div>
+        <p class="fhint">12 to 64 letters, numbers, spaces, dots, dashes or _. Keep it private: send it separately from your address.</p>
+        <p class="fwarn" id="f-warn" hidden></p>
+        <p class="ferr" id="f-err" hidden></p>
+      </div>
+      <div class="fcol fmine">
+        <div class="flbl">Send your friends</div>
+        <div class="mine" id="f-mine"></div>
+        <button class="btn" id="b-fcopy" type="button">Copy invite for friends</button>
+        <p class="fhint">Copies your address, port and release only (never your room key). The first time, Windows may ask to let savagewind.exe through the firewall: allow it.</p>
+        <details class="fadv" id="f-adv">
+          <summary id="f-adv-sum">Advanced (Port: 7790)</summary>
+          <div class="fadv-body">
+            <label class="flbl" for="f-port">Local UDP port</label>
+            <input id="f-port" type="text" inputmode="numeric" spellcheck="false" autocomplete="off" maxlength="5" placeholder="7790">
+            <p class="fhint">Default <b>7790</b> (1024 to 65535). Only change if another program uses 7790.</p>
+          </div>
+        </details>
+      </div>
+    </div>
+    <div class="actions"><button class="btn" id="b-fsave" type="button">Save</button><span class="fok" id="f-ok"></span>
+      <span class="grow"></span><button class="btn" id="b-fback" type="button">Back</button></div>
   </section>
 
   <!-- ============================================================ credits -->

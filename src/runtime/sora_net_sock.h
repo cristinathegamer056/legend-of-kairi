@@ -23,10 +23,87 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#ifndef SORA_NO_UDPNET
+#include <netdb.h>
+#endif
 #endif
 
 typedef struct { intptr_t fd; bool ok; } NetSock;
 
+// (s292 udplab) lab only, a start-time env switch: SAVAGEWIND_SORA_NET_BIND=127.0.0.1 (sora_net.h net_init_from_env sets
+// this) binds the UDP port to 127.0.0.1 only, so two copies on ONE PC talk without a listen on every interface (a new exe
+// path that listens on INADDR_ANY pops the Windows Firewall prompt). Default false = INADDR_ANY, exactly as before.
+static bool g_nsock_lo_only;
+
+// (s306 dns, from neon s304-5's nsock_resolve_host_) a host name worth a DNS lookup: letters, digits, '-' and '.', at most
+// 253, no leading '.' / '-', no trailing '-', no "..", and not only digits and dots (a malformed IPv4 literal such as "1.2.3"
+// or "300.1.1.1" never reaches getaddrinfo). Plain C (no socket call): the solo build keeps it too.
+static inline bool nsock_host_ok(const char *host) {
+    if (!host || !*host) return false;
+    bool has_non_numdot = false;
+    size_t len = 0;
+    for (const char *p = host; *p; p++, len++) {
+        char c = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+        if (!ok || len >= 253) return false;
+        if (len == 0 && (c == '.' || c == '-')) return false;
+        if (c == '-' && p[1] == 0) return false;
+        if (c == '.' && p[1] == '.') return false;
+        if ((c < '0' || c > '9') && c != '.') has_non_numdot = true;
+    }
+    return has_non_numdot;
+}
+
+// (s306 dns) "host[:port]" -> host (cap bytes incl. the 0) + port (1..65535; none = 0), nothing looked up: the split half of
+// nsock_parse_addr below (which is this + the IPv4 / DNS step), so the background lookup (sora_net_dns.h) reads an entry
+// exactly as the one-shot path does. Leading / trailing spaces, tabs, CR/LF allowed; false = no host or a bad port / tail.
+static inline bool nsock_split_addr(const char *txt, char *host, size_t cap, uint16_t *port) {
+    if (!txt || !host || cap < 2 || !port) return false;
+    size_t n = 0;
+    while (*txt == ' ' || *txt == '\t') txt++;
+    while (txt[n] && txt[n] != ':' && txt[n] != ' ' && txt[n] != '\t' && txt[n] != '\r' && txt[n] != '\n') {
+        if (n >= cap - 1) return false;
+        host[n] = txt[n], n++;
+    }
+    if (!n) return false;
+    host[n] = 0;
+    txt += n;
+    uint16_t p = 0;
+    if (*txt == ':') {
+        txt++;
+        if (*txt < '0' || *txt > '9') return false;
+        int v = 0;
+        while (*txt >= '0' && *txt <= '9') { v = v * 10 + (*txt++ - '0'); if (v > 65535) return false; }
+        if (v < 1) return false;
+        p = (uint16_t)v;
+    }
+    while (*txt == ' ' || *txt == '\t' || *txt == '\r' || *txt == '\n') txt++;
+    if (*txt != 0) return false;
+    *port = p;
+    return true;
+}
+
+#ifdef SORA_NO_UDPNET
+// (s293 twopkg) the single-player package (make NO_UDPNET=1): no socket is ever opened, and the DLL imports nothing from
+// WS2_32 (objdump -p; the address parsers below stay: they are plain C). Same names, so sora_net.h compiles unchanged.
+static inline bool nsock_open(NetSock *s, uint16_t port, bool broadcast) { (void)port, (void)broadcast; s->fd = -1, s->ok = false; return false; }
+static inline int nsock_send(NetSock *s, uint32_t ip_be, uint16_t port, const void *buf, int len) { (void)s, (void)ip_be, (void)port, (void)buf, (void)len; return -1; }
+static inline int nsock_recv_ex(NetSock *s, void *buf, int cap, uint32_t *from_ip_be, uint16_t *from_port) { (void)s, (void)buf, (void)cap, (void)from_ip_be, (void)from_port; return -1; }
+static inline int nsock_recv(NetSock *s, void *buf, int cap, uint32_t *from_ip_be, uint16_t *from_port) { return nsock_recv_ex(s, buf, cap, from_ip_be, from_port); }
+static inline void nsock_close(NetSock *s) { s->fd = -1, s->ok = false; }
+static inline bool nsock_resolve_host_(const char *host, uint32_t *ip_be) { (void)host, (void)ip_be; return false; }
+#else
+#ifdef _WIN32
+static inline bool nsock_wsa_init_(void) {
+    static bool wsa_up;
+    if (!wsa_up) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa)) return false;
+        wsa_up = true;
+    }
+    return true;
+}
+#endif
 static inline void nsock_closefd_(intptr_t fd) {
 #ifdef _WIN32
     closesocket((SOCKET)fd);
@@ -38,12 +115,7 @@ static inline void nsock_closefd_(intptr_t fd) {
 static inline bool nsock_open(NetSock *s, uint16_t port, bool broadcast) {
     s->fd = -1, s->ok = false;
 #ifdef _WIN32
-    static bool wsa_up;
-    if (!wsa_up) {
-        WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa)) return false;
-        wsa_up = true;
-    }
+    if (!nsock_wsa_init_()) return false;
     SOCKET fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd == INVALID_SOCKET) return false;
     u_long on = 1;
@@ -69,7 +141,7 @@ static inline bool nsock_open(NetSock *s, uint16_t port, bool broadcast) {
     }
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET, a.sin_port = htons(port), a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_family = AF_INET, a.sin_port = htons(port), a.sin_addr.s_addr = htonl(g_nsock_lo_only ? INADDR_LOOPBACK : INADDR_ANY);
     if (bind(fd, (struct sockaddr *)&a, sizeof a)) { nsock_closefd_((intptr_t)fd); return false; }
     s->fd = (intptr_t)fd, s->ok = true;
     return true;
@@ -93,7 +165,15 @@ static inline int nsock_send(NetSock *s, uint32_t ip_be, uint16_t port, const vo
 // bytes received, 0 = nothing waiting (or a transient error: retry next frame), -1 = error / not open.
 // A datagram bigger than cap is dropped on Windows (WSAEMSGSIZE -> 0) and truncated to cap on Linux:
 // the protocol's own length checks reject it either way.
+// (s292 mpsec, review L7) nsock_recv_ex: the same, but -2 = ONE datagram dropped (too big for cap: WSAEMSGSIZE; or a port
+// unreachable report: WSAECONNRESET / ECONNREFUSED): more may be waiting, read on (sora_net_udp.h nudp_recv does, so an
+// oversize datagram from anyone no longer ends the tick's receive). nsock_recv = exactly as before (-2 -> 0).
+static inline int nsock_recv_ex(NetSock *s, void *buf, int cap, uint32_t *from_ip_be, uint16_t *from_port);
 static inline int nsock_recv(NetSock *s, void *buf, int cap, uint32_t *from_ip_be, uint16_t *from_port) {
+    int n = nsock_recv_ex(s, buf, cap, from_ip_be, from_port);
+    return n == -2 ? 0 : n;
+}
+static inline int nsock_recv_ex(NetSock *s, void *buf, int cap, uint32_t *from_ip_be, uint16_t *from_port) {
     if (!s->ok) return -1;
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
@@ -102,13 +182,14 @@ static inline int nsock_recv(NetSock *s, void *buf, int cap, uint32_t *from_ip_b
     int n = recvfrom((SOCKET)s->fd, (char *)buf, cap, 0, (struct sockaddr *)&a, &al);
     if (n == SOCKET_ERROR) {
         int e = WSAGetLastError();
-        return (e == WSAEWOULDBLOCK || e == WSAECONNRESET || e == WSAEMSGSIZE || e == WSAEINTR) ? 0 : -1;
+        return (e == WSAECONNRESET || e == WSAEMSGSIZE) ? -2 : (e == WSAEWOULDBLOCK || e == WSAEINTR) ? 0 : -1;
     }
 #else
     socklen_t al = sizeof a;
     ssize_t n = recvfrom((int)s->fd, buf, (size_t)cap, MSG_DONTWAIT, (struct sockaddr *)&a, &al);
-    if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNREFUSED) ? 0 : -1;
+    if (n < 0) return errno == ECONNREFUSED ? -2 : (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1;
 #endif
+    if (n == 0) return -2;  // 0-byte datagram: count as junk and keep draining
     if (from_ip_be) *from_ip_be = a.sin_addr.s_addr;
     if (from_port) *from_port = ntohs(a.sin_port);
     return (int)n;
@@ -118,6 +199,33 @@ static inline void nsock_close(NetSock *s) {
     if (s->ok) nsock_closefd_(s->fd);
     s->fd = -1, s->ok = false;
 }
+
+// (neon s304-5) IPv4 hostname resolution for Tailscale MagicDNS ("tyler-pc" / "x.ts.net"), called ONLY as a fallback
+// from nsock_parse_addr when nsock_parse_ip fails (peer-list read / net on, never per-frame). Guarded by !SORA_NO_UDPNET
+// so the solo DLL never imports ws2_32.dll.
+static inline bool nsock_resolve_host_(const char *host, uint32_t *ip_be) {
+    if (!ip_be || !nsock_host_ok(host)) return false;  // (s306 dns: the same name check as before, now shared with sora_net_dns.h)
+#ifdef _WIN32
+    if (!nsock_wsa_init_()) return false;
+#endif
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return false;
+    bool got = false;
+    for (struct addrinfo *r = res; r; r = r->ai_next) {
+        if (r->ai_family == AF_INET && r->ai_addr && (size_t)r->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            *ip_be = ((const struct sockaddr_in *)r->ai_addr)->sin_addr.s_addr;
+            got = true;
+            break;
+        }
+    }
+    freeaddrinfo(res);
+    return got;
+}
+#endif  // SORA_NO_UDPNET
 
 // dotted quad "a.b.c.d" (leading/trailing spaces, tabs, CR/LF allowed) -> network byte order
 static inline bool nsock_parse_ip(const char *txt, uint32_t *ip_be) {
@@ -137,27 +245,17 @@ static inline bool nsock_parse_ip(const char *txt, uint32_t *ip_be) {
     return true;
 }
 
-// (mp4) "a.b.c.d" or "a.b.c.d:port" (port 1..65535; none = *port 0) -> ip in network byte order. Trailing blanks allowed.
+// (mp4, s304-5) "a.b.c.d[:port]" or MagicDNS "host[:port]" (port 1..65535; none = *port 0) -> ip in network byte order.
+// IPv4 literal path runs first with zero DNS; getaddrinfo (AF_INET, SOCK_DGRAM) is only attempted when IPv4 parsing fails.
+// (s306 dns) the host / port split is nsock_split_addr (same rules, same 260-byte host buffer as before)
 static inline bool nsock_parse_addr(const char *txt, uint32_t *ip_be, uint16_t *port) {
-    if (!txt) return false;
-    char buf[48];
-    size_t n = 0;
-    while (*txt == ' ' || *txt == '\t') txt++;
-    while (txt[n] && txt[n] != ':' && txt[n] != ' ' && txt[n] != '\t' && txt[n] != '\r' && txt[n] != '\n' && n < sizeof buf - 1) buf[n] = txt[n], n++;
-    buf[n] = 0;
-    if (!nsock_parse_ip(buf, ip_be)) return false;
-    txt += n;
-    *port = 0;
-    if (*txt == ':') {
-        txt++;
-        if (*txt < '0' || *txt > '9') return false;
-        int v = 0;
-        while (*txt >= '0' && *txt <= '9') { v = v * 10 + (*txt++ - '0'); if (v > 65535) return false; }
-        if (v < 1) return false;
-        *port = (uint16_t)v;
-    }
-    while (*txt == ' ' || *txt == '\t' || *txt == '\r' || *txt == '\n') txt++;
-    return *txt == 0;
+    if (!txt || !ip_be || !port) return false;
+    char buf[260];
+    uint16_t p = 0;
+    if (!nsock_split_addr(txt, buf, sizeof buf, &p)) return false;
+    if (!nsock_parse_ip(buf, ip_be) && !nsock_resolve_host_(buf, ip_be)) return false;
+    *port = p;
+    return true;
 }
 
 // ---- (s187) Melty Net: a room instead of the UDP mesh (recon/melty/handoff-2026-11-10, runtime/melty/) ----
@@ -175,6 +273,7 @@ static inline bool nsock_parse_addr(const char *txt, uint32_t *ip_be, uint16_t *
 #else
 #include "sora_melty_types.h"  // (s209 step 2: the lab calls' plain types)
 #define SORA_MELTY_EVERYONE (-1)
+static inline int sora_melty_rtt_ms(void) { return -1; }  // (s293) no connector / test fakes: no ping ("--" in the Debug Menu)
 typedef struct sora_melty_peer_event { uint16_t peer; uint8_t joined; char name[64]; } sora_melty_peer_event;
 #ifdef SORA_MELTY_FAKE
 static int sora_melty_start(const char *folder, const char *game, const char *name);

@@ -1210,7 +1210,7 @@ static void pl_df_cleanup(void) {  // (pl_cleanup: every Limit's end; s150 revie
 // the offer + the Triangle (sora.c pl_tick_press, in place of the step window)
 static void pl_df_press(uint64_t *press, const float p[3], float to_u) {
     int offer = 0;
-    bool left = PLM.t < (float)g_df_time;
+    bool left = PLM.t < pab_limit_time((float)g_df_time);  // (s293 abil2: pab_limit_time = Combination Boost, also below; combiboost 0 = unchanged)
     if ((PLM.step == 1 || PLM.step == 2) && !DF.timed && !DF.mega && left) {
         if (DF.rockets >= 3) offer = g_df_mega ? 348 : 0;
         else if (g_df_rocket && !DF.rk.on && PLM.step == 1 && df_count(DFK_HOVER, DFS_HOVER) >= 10) offer = 347;
@@ -1254,7 +1254,7 @@ static void pl_df_chain(const float p[3], float to_u, float kh) {
         if (PLM.tstep >= st->len) DF.fan_pending = g_df_fan != 0, df_stage(1, p, to_u);
         break;
     case 1:  // idle 1500 (loops, re-issued every pass)
-        if (PLM.t >= (float)g_df_time) pl_df_timeout(p, to_u);
+        if (PLM.t >= pab_limit_time((float)g_df_time)) pl_df_timeout(p, to_u);
         break;
     case 2:  // Rocket 1504 (70 f)
         if (PLM.tstep >= st->len) DF.rk.on = false, df_stage(1, p, to_u);
@@ -1299,7 +1299,7 @@ static void pl_df_tick(const float p[3], float to_u, const uint64_t *ea, float (
         PLOG("[plimit] Duck Flare: Megaduck bombs centre %.2f %.2f %.2f (%s)\n", DF.bb_c[0], DF.bb_c[1], DF.bb_c[2], li >= 0 ? "target" : "Sora");
     }
     // hover spawn: every 2 frames while idle, < 3 Rocket Flares, no fan / missile alive, < 16 hovering
-    if ((PLM.step == 1 || PLM.step == 2) && g_df_hover && !DF.timed && !DF.mega && DF.rockets < 3 && PLM.t < (float)g_df_time && !df_count(DFK_FAN, DFS_APPEAR) &&
+    if ((PLM.step == 1 || PLM.step == 2) && g_df_hover && !DF.timed && !DF.mega && DF.rockets < 3 && PLM.t < pab_limit_time((float)g_df_time) && !df_count(DFK_FAN, DFS_APPEAR) &&
         !df_count(DFK_FAN, DFS_FLY) && !df_count(DFK_ROCKET, DFS_FLY)) {
         DF.spawn_acc += kh;
         for (int guard = 0; DF.spawn_acc >= 2.0f && guard < 2; guard++) {
@@ -1405,7 +1405,7 @@ static void pl_chain(const float p[3], float kh, float to_u) {
         if (mo && PLM.clk[a] >= mo->frames) PLM.clk[a] = st->loop ? fmodf(PLM.clk[a], (float)mo->frames) : (float)mo->frames - 0.01f;
     }
     if (d->custom) { pl_df_chain(p, to_u, kh); return; }  // (s150) Duck Flare's own flow
-    if (st->tlimit > 0 && PLM.tstep >= st->tlimit) { pl_end("limit time over (no follow-up)"); return; }
+    if (st->tlimit > 0 && PLM.tstep >= pab_limit_time(st->tlimit)) { pl_end("limit time over (no follow-up)"); return; }  // (s293 abil2 Combination Boost: combiboost 0 = tlimit)
     if (PLM.tstep >= st->len && !st->loop) {
         const PlStep *sp = pl_step();
         if (PLM.step + 1 < d->nstep && sp->auto_next) pl_next_step(NULL, 0, p, to_u, "motion ended");

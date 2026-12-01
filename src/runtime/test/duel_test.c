@@ -14,6 +14,7 @@
 #include "sora_duel_reflect.h"
 #include "sora_duel_act.h"
 #include "sora_duel_magnet.h"  // (s289 duelmagnet, magnet_tests)
+#include "sora_duel_att.h"     // (s311 duelprompt, att_tests)
 
 static int fails, runs;
 #define CHECK(c) do { runs++; if (!(c)) fails++, printf("FAIL line %d: %s\n", __LINE__, #c); } while (0)
@@ -483,7 +484,7 @@ static void reflect_tests(void) {
     CHECK(!strcmp(du_src_name(0), "blade") && !strcmp(du_src_name(1), "Fire") && !strcmp(du_src_name(2), "Blizzard") && !strcmp(du_src_name(3), "Thunder"));
     CHECK(!strcmp(du_src_name(7), "Reflect") && !strcmp(du_src_kind(7), "Reflect") && !strcmp(du_src_name(4), "Keyblade throw"));
     CHECK(!strcmp(du_src_name(5), "another attack") && !strcmp(du_src_name(6), "Magnet"));  // (s289 duelmagnet: 6 = Magnet)
-    CHECK(!strcmp(du_src_name(8), "another attack") && !strcmp(du_src_name(255), "another attack") && !strcmp(du_src_name(-1), "another attack"));
+    CHECK(!strcmp(du_src_name(8), "Magnesis") && !strcmp(du_src_name(9), "another attack") && !strcmp(du_src_name(255), "another attack") && !strcmp(du_src_name(-1), "another attack"));
 
     // a src 7 HIT on the wire (du_hit_out fills op / id / hseq / from / at), A then B
     uint8_t buf[NET_PKT_MAX];
@@ -983,7 +984,99 @@ static void magnet_tests(void) {
     CHECK(du_mag_break(true, true, true, false, true, true) == DUM_BRK_GUARD);   // (both: Square's)
 }
 
+// (s310 nits 2+3) duelhorseall's walk, one actor: the name before the matrix read (nh_look's order); a horse 3 m or more above /
+// below Link (a stable roof, under a bridge) does not count, like the friend pick's |dy| < 3 m
+static int g_wk_reads;
+static float g_wk_y;
+static bool wk_mtx(uint64_t a, float m[12]) {
+    (void)a;
+    g_wk_reads++;
+    memset(m, 0, 12 * sizeof m[0]);
+    m[3] = 3.0f, m[7] = g_wk_y, m[11] = 4.0f;
+    return true;
+}
+static bool wk_mtx_bad(uint64_t a, float m[12]) { (void)a, (void)m; g_wk_reads++; return false; }
+static void walk_tests(void) {
+    const float at[3] = {0, 10.0f, 0};
+    g_wk_reads = 0, g_wk_y = 10.0f;
+    CHECK(du_walk_one(1, "Enemy_Bokoblin_Junior", wk_mtx, at) < 0 && du_walk_one(2, "GameRomHorseSaddle_00", wk_mtx, at) < 0 &&
+          du_walk_one(3, NULL, wk_mtx, at) < 0);
+    CHECK(g_wk_reads == 0);  // (nits 2: not a horse = no matrix read)
+    CHECK(fabsf(du_walk_one(4, "GameRomHorse00L", wk_mtx, at) - 5.0f) < 1e-4f && g_wk_reads == 1);  // (flat 3-4-5)
+    CHECK(du_walk_one(5, "GameRomHorse00L", wk_mtx_bad, at) < 0 && g_wk_reads == 2);                 // (unreadable: not one)
+    g_wk_y = 12.9f;
+    CHECK(fabsf(du_walk_one(6, "Animal_Horse_A", wk_mtx, at) - 5.0f) < 1e-4f);  // (2.9 m up: still near)
+    g_wk_y = 7.1f;
+    CHECK(fabsf(du_walk_one(7, "Animal_Horse_A", wk_mtx, at) - 5.0f) < 1e-4f);  // (2.9 m down)
+    g_wk_y = 13.0f;
+    CHECK(du_walk_one(8, "GameRomHorse01", wk_mtx, at) < 0);  // (nits 3: on a stable roof above Link)
+    g_wk_y = 4.0f;
+    CHECK(du_walk_one(9, "GameROMMotorcycle", wk_mtx, at) < 0);  // (nits 3: under a bridge Link stands on)
+}
+
+// (s311 duelprompt) runtime/sora_duel_att.h: BotW's chosen Action list read from a fake ksys::act::Attention in host memory
+// (the 1.9.0 shape: s32 size at +0x7a8, data at +0x7b0; entry +8 = AttClient; client +0xa0 = res; res +0x2b4 = AttActionCode)
+static uint8_t g_att_mem[0x2000];
+static bool g_att_deny;  // (a read the "game" refuses)
+static bool att_ok(uint64_t a, size_t n) {
+    uint64_t lo = (uint64_t)(uintptr_t)g_att_mem;
+    return !g_att_deny && a >= lo && a + n <= lo + sizeof g_att_mem;
+}
+#define ATT_AT(off) ((uint64_t)(uintptr_t)(g_att_mem + (off)))
+static void att_put64(size_t off, uint64_t v) { memcpy(g_att_mem + off, &v, 8); }
+static void att_put32(size_t off, uint32_t v) { memcpy(g_att_mem + off, &v, 4); }
+// entry i at 0x1000 + i*0x40 (client at +0x20 of it, res at 0x1800 + i*0x80): code
+static void att_entry(int i, uint32_t code) {
+    size_t e = 0x1000 + (size_t)i * 0x40, cl = e + 0x20, res = 0x1100 + (size_t)i * 0x80;  // (res: 0x1100.. + 0x2b4 stays < 0x2000)
+    att_put64(0xe00 + (size_t)i * 8, ATT_AT(e));
+    att_put64(e + 8, ATT_AT(cl));
+    att_put64(cl + 0xa0, ATT_AT(res));
+    att_put32(res + 0x2b0, 0), att_put32(res + 0x2b4, code);
+}
+static void att_tests(void) {
+    memset(g_att_mem, 0, sizeof g_att_mem);
+    uint64_t inst = ATT_AT(0);
+    att_put64(0x7b0, ATT_AT(0xe00));
+    CHECK(du_att_action(inst, att_ok) == 0);  // (size 0: nothing)
+    att_entry(0, 0x1800010u);                 // Check = "Examine"
+    att_put32(0x7a8, 1);
+    CHECK(du_att_action(inst, att_ok) == 0x1800010u && !strcmp(du_att_name(0x1800010u), "Check"));
+    CHECK(du_att_action(0, att_ok) == 0 && du_att_action(inst, NULL) == 0);
+    g_att_deny = true;
+    CHECK(du_att_action(inst, att_ok) == 0);  // (unreadable: no action, the prompts as before)
+    g_att_deny = false;
+    att_entry(0, 0x1800000u), att_entry(1, 0x1800001u), att_put32(0x7a8, 2);  // (None first, Talk second: the A press skips None)
+    CHECK(du_att_action(inst, att_ok) == 0x1800001u && !strcmp(du_att_name(0x1800001u), "Talk"));
+    att_put32(0x7a8, 9);  // (more than the cap of 8: out of shape)
+    CHECK(du_att_action(inst, att_ok) == 0);
+    att_put32(0x7a8, (uint32_t)-1);
+    CHECK(du_att_action(inst, att_ok) == 0);
+    att_entry(1, 0x1800000u + DU_ATT_NCODES), att_put32(0x7a8, 2);  // (past Dummy: an odd code)
+    CHECK(du_att_action(inst, att_ok) == 0 && !strcmp(du_att_name(0x1800000u + DU_ATT_NCODES), "?"));
+    att_entry(1, 0x1800029u);  // Dummy, the last one
+    CHECK(du_att_action(inst, att_ok) == 0x1800029u && !strcmp(du_att_name(0x1800029u), "Dummy"));
+    att_put64(0xe00, 0);  // (a null entry is skipped)
+    CHECK(du_att_action(inst, att_ok) == 0x1800029u);
+    att_put64(0x7b0, 0);  // (no data pointer)
+    CHECK(du_att_action(inst, att_ok) == 0);
+    // names: the enum's order (actAttention.h): Ride 0x1800016, Cook 0x180001b, PickUp 0x1800020
+    CHECK(!strcmp(du_att_name(0x1800016u), "Ride") && !strcmp(du_att_name(0x180001bu), "Cook") && !strcmp(du_att_name(0x1800020u), "PickUp"));
+    CHECK(DU_ATT_NCODES == 42);
+    // the hold
+    uint64_t seen = 0;
+    CHECK(!du_att_hold(0, T0, &seen) && seen == 0);
+    CHECK(du_att_hold(0x1800010u, T0, &seen) && seen == T0);
+    CHECK(du_att_hold(0, T0 + DU_ATT_HOLD_MS - 1, &seen));   // (the list empty for a read: still BotW's)
+    CHECK(!du_att_hold(0, T0 + DU_ATT_HOLD_MS, &seen));      // (over)
+    CHECK(du_att_hold(0x1800001u, T0 + 5000, &seen) && seen == T0 + 5000);
+    CHECK(!du_att_hold(0x1800000u, T0 + 5000 + DU_ATT_HOLD_MS, &seen));  // (None does not refresh it)
+    seen = T0 + 10;
+    CHECK(!du_att_hold(0, T0, &seen));  // (a clock behind the seen time: no hold)
+}
+
 int main(void) {
+    att_tests();  // (s311 duelprompt)
+    walk_tests();
     god_tests();
     block_tests();
     throw_tests();

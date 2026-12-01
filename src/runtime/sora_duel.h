@@ -41,6 +41,7 @@
 #include "sora_duel_reflect.h"  // (s289 duelreflect)
 #include "sora_duel_act.h"      // (s289 lab hooks: "duel act <verb>")
 #include "sora_duel_magnet.h"   // (s289 duelmagnet)
+#include "sora_duel_att.h"      // (s311 duelprompt: BotW's own A action keeps Triangle)
 
 #define DU_NQ 160
 #define DU_FAKE_K (-2)          // DU.k of the pretend opponent
@@ -53,6 +54,13 @@
 static float g_du_ring_m = DU_RING_M, g_du_near_m = DU_NEAR_M;
 static float g_du_horse_m = DU_HORSE_M;  // (s290 duelhorse) live "set duelhorse <m>", 0 = as before
 static int g_du_ride = 1;  // (s291 duelride) live "set duelride 0|1": no "Duel" toward a friend who rides / while we ride, a friend's horse puppet = a horse (default 1 as duelhorse; 0 = as s290)
+// (s309 duelhorseall) live "set duelhorseall 0|1" (default 0 = as before): duelhorse also counts the horses BotW's enemy list
+// never holds (linkpos.c enemy_name_ok takes Enemy_* / Animal_* only, so du_horse_name's GameRomHorse* / GameROMMotorcycle
+// branch never matched there): a registered horse, the lab's labhorse, the Master Cycle. Found with nethorse's actor walk
+// (du_own_horse_scan: at most once per DU_OWN_HORSE_MS, only on a frame the "Duel" prompt would show). Seen in the s309 UDP lab
+// (sb/s309/lab/copy2_s309_1.log:347550): copy2's scripted X 1.68 m from GameRomHorse01 asked PC for a duel instead of mounting.
+static int g_du_horse_all;
+#define DU_OWN_HORSE_MS 1000
 static bool g_du_r1_once;  // (s275) live "duel lock": one R1 press for the one-game check (sora.c lock_tick)
 static int g_du_lock = 1;  // (s275; default ON s279, his two-copy check "test 1 works") live "set duellock 0" = off: the opponent is a KH2 target in the FIGHT (sora.c targets_build)
 static int g_du_ring_pct = 250, g_du_chase = 1, g_du_limit_s = 180, g_du_fake_hit_ms = 4000, g_du_fake_pow = 100;
@@ -121,6 +129,8 @@ static struct {
     uint64_t scan_at;
     float scan_enemy_m, scan_chase_m;
     float scan_horse_m;  // (s290 duelhorse) the nearest mountable horse, -1 none within g_du_horse_m
+    uint64_t own_horse_at;  // (s309 duelhorseall) the last du_own_horse_scan (0 = none yet)
+    float own_horse_m;      // ... its answer (flat m, -1 none)
     float scan_at_pos[3];
     // fx
     int ring_fx;
@@ -410,6 +420,7 @@ static void du_decline(int ans, int why, const char *log_why, uint64_t now) {
 }
 
 // ---- hits: the victim's side ----
+static void ms_guard_hit(uint64_t now, const char *why);  // (s293 slamfix, magslamguard: sora_magslam.h; a no-op without it)
 static void du_take_hit(const NetDuelMsg *m, uint64_t now) {
     if (DU.sm.phase != DU_FIGHT) return;
     int life = linkpos_link_life();
@@ -450,6 +461,7 @@ static void du_take_hit(const NetDuelMsg *m, uint64_t now) {
         return;
     }
     if (mag) du_mag_note_hit(&DMP, m->hseq, true);
+    if (m->src == DU_SRC_MAGNESIS) ms_guard_hit(now, "a duel slam");  // (s293 slamfix: the guard's clock; magslamguard 0 = nothing changes)
     DU.own_write_ms = now, DU.front_at = now, memcpy(DU.front_from, m->from, 12);
     if (DU.life_ok >= 0) DU.life_ok = after;
     DU.nhits_taken++;
@@ -649,6 +661,15 @@ static void du_magnet_pull(MgMagnet *m, int T, float left, float to_u) {
             q.hold_cm, q.swirl, q.frames, du_fake() ? " (the pretend friend: no body to pull)" : "");
     if (!du_fake()) du_send(&q, now);
 }
+#ifdef NO_MAGNE_190  // (s292 magslam: a Magnesis object slammed into the duel opponent; ms_frame from du_frame; live magslam, default 0;
+#include "sora_magslam.h"  //  needs sora_net_objs.h before this header, as sora.c has it; without it (duelglue_test's stubbed game) a no-op)
+#else
+static inline void ms_frame(uint64_t now) { (void)now; }
+#define MS_FREE_ID 0x4D534C4Du
+static inline void ms_free_take(int k, const NetDuelMsg *m, uint64_t now) { (void)k, (void)m, (void)now; }
+static void ms_guard_hit(uint64_t now, const char *why) { (void)now, (void)why; }
+static inline void rh_off(const char *why) { (void)why; }  // (s300 rockhit)
+#endif
 // (s275) sora.c targets_build: the opponent's stand-in target while the FIGHT runs (his drawn feet; HP % from his SNAP, the
 // pretend friend's own life). Only DU_ACTOR_TAG leaves here: every g_lock.actor reader outside sora.c's Target list compares
 // it against BotW's enemy list (no match), none dereferences it.
@@ -915,6 +936,7 @@ static void du_on_msg(int k, const NetDuelMsg *m, uint64_t now) {
         }
         return;
     case NDO_HIT:
+        if (!mine && m->id == MS_FREE_ID && m->src == DU_SRC_MAGNESIS) { ms_free_take(k, m, now); return; }  // (s292 magslamfree)
         if (!mine || DU.sm.phase != DU_FIGHT || !du_seen_add(&DU.seen, m->hseq)) return;
         du_take_hit(m, now);
         return;
@@ -953,6 +975,8 @@ static void du_on_msg(int k, const NetDuelMsg *m, uint64_t now) {
         return;
     case NDO_RING: {
         if (m->a == NET.me || m->b == NET.me) return;  // (our own duel: we draw it from our state)
+        // (s292 mpsec) a ring comes from one of its two duelists (du_ring_send: a = his own id): nobody draws rings for others
+        if (k < 0 || k >= NET_MAX_PEERS || (NET.slot[k].p.player != m->a && NET.slot[k].p.player != m->b)) return;
         uint8_t lo = m->a < m->b ? m->a : m->b, hi = m->a < m->b ? m->b : m->a;
         int s = -1;
         for (int i = 0; i < NET_MAX_PEERS; i++) {
@@ -1124,6 +1148,7 @@ static void du_frame(uint64_t now) {
     du_act_frame(now);  // (s289 lab: a "duel act" nothing took; none waiting = nothing)
     if (!g_duel || !g_on) {
         du_mag_stop(DUM_END_OFF, DUM_BRK_NONE, now);  // (s289 duelmagnet: no pull = nothing)
+        rh_off(g_on ? "duel 0" : "Sora mode off");   // (s300 rockhit: ms_frame does not run now; not hooked = nothing)
         bool other = false;  // (s284, s273 review L12: two others' ring seen here is cleaned up too)
         for (int i = 0; i < NET_MAX_PEERS; i++) other = other || DU.other[i].on;
         if (DUS.live || DUS.floor || DU.sm.phase != DU_IDLE || DU.ring_fx >= 0 || other) du_off_all(g_on ? "duel 0" : "Sora mode off", now);
@@ -1134,6 +1159,7 @@ static void du_frame(uint64_t now) {
     int k;
     NetDuelMsg m;
     while (net_duel_pop(&k, &m)) du_on_msg(k, &m, now);
+    ms_frame(now);  // (s292 magslam: magslam 0 = nothing)
     if (du_mag_stale(&DMP, *(volatile uint32_t *)(uintptr_t)PAUSE_STATE != 0, now))  // (s289 duelmagnet: no driving frame for 1 s:
         du_mag_stop(DUM_END_OFF, DUM_BRK_NONE, now);                                   //  Link has the pad, a climb / swim / event)
     // hits taken outside a duel (the gate's "a hit in 10 s"): a life drop we did not write
@@ -1277,10 +1303,65 @@ static bool du_ride_near(uint64_t now) {
         said = why, said_at = now, LOG("[duel] %s: no \"Duel\" prompt (X stays BotW's)\n", why == DURB_WE_RIDE ? "our Link rides" : "a friend's horse is near");
     return why != DURB_NONE;
 }
+// (s309 duelhorseall) the nearest horse BotW's enemy list never holds (du_horse_name: GameRomHorse* without Saddle / Reins, the
+// Master Cycle; a nethorse puppet counts too) to at, flat m (s310: within 3 m of its height); -1 = none / no actor walk here. The walk = nethorse's nh_look
+// (sora_net_objs.h no_all_actors from Link's proc unit, every read checked), into its own buffer.
+#if defined(NO_MAGNE_190)
+static uint64_t g_du_walk[NO_MAX_ACTORS];
+static float du_own_horse_scan(const float at[3]) {
+    no_bind();
+    uint64_t la = no_link_actor();
+    if (!la || !SW_HAS(NOB.api, actor_name)) return -1.0f;
+    int n = no_all_actors(no_rd64(la + 0x68), g_du_walk, NO_MAX_ACTORS);
+    float best = -1.0f;
+    for (int i = 0; i < n; i++) {
+        uint64_t a = g_du_walk[i];
+        if (a == la || no_rd8(a + 0x64) == 3) continue;
+        float d = du_walk_one(a, NOB.api->actor_name(a), no_mtx, at);  // (s310 nits 2 + 3: the name before the matrix, |dy| < 3 m: sora_duel_core.h)
+        if (d >= 0 && (best < 0 || d < best)) best = d;
+    }
+    return best;
+}
+#elif !defined(DU_OWN_HORSE_STUB)  // (a test without the objs header and without its own stub: no walk)
+static float du_own_horse_scan(const float at[3]) { (void)at; return -1.0f; }
+#endif
+// -> true = duelhorseall 1 and such a horse within duelhorse m (scanned at most once per DU_OWN_HORSE_MS; one duellog line / 5 s)
+static bool du_own_horse_near(uint64_t now) {
+    static uint64_t said_at;
+    if (!g_du_horse_all || g_du_horse_m <= 0) return false;
+    if (!DU.own_horse_at || now >= DU.own_horse_at + DU_OWN_HORSE_MS || now < DU.own_horse_at) {
+        float me[3] = {g_body[0], g_body[1], g_body[2]};
+        DU.own_horse_m = du_own_horse_scan(me), DU.own_horse_at = now ? now : 1;
+    }
+    float m = DU.own_horse_m;
+    if (m < 0 || m > g_du_horse_m) return false;
+    if (g_duel_log && (!said_at || now >= said_at + 5000)) said_at = now ? now : 1, LOG("[duel] a horse %.1f m off (duelhorseall): no \"Duel\" prompt (X stays BotW's)\n", m);
+    return true;
+}
 static void du_ride_said(int k, uint64_t now) {
     static uint64_t said_at[NET_MAX_PEERS];
     if (g_duel_log && k >= 0 && k < NET_MAX_PEERS && now >= said_at[k] + 5000)
         said_at[k] = now, LOG("[duel] %s rides: no \"Duel\" prompt toward him\n", NET.slot[k].p.name[0] ? NET.slot[k].p.name : "a friend");
+}
+// (s311 duelprompt) BotW's chosen Action target's code now (sora_duel_att.h: Examine, Talk, Pick up ...; 0 = none). 1.9.0 only
+// (the pause_state row tells the version, as sora_net_objs.h does); another version = 0 = the prompts as before.
+#if !defined(DU_ATT_STUB)  // (a host test brings its own)
+static uint32_t du_att_scan(void) {
+    const SoraSites *ss = sora_sites();
+    if (!ss || ss->pause_state != 0x7001e1611cull || !rd_ok(DU_ATT_INST_190, 8)) return 0;
+    return du_att_action(*(const volatile uint64_t *)(uintptr_t)DU_ATT_INST_190, rd_ok);
+}
+#endif
+// -> true = BotW has its own A action now (or had one within DU_ATT_HOLD_MS): the duel prompt txt yields, Triangle stays BotW's.
+// One duellog line per 5 s while it holds a prompt back.
+static struct { uint64_t seen_at, said_at; uint32_t last; } DUATT;
+static bool du_botw_action(uint64_t now, const char *txt) {
+    uint32_t code = du_att_scan();
+    if (code) DUATT.last = code;
+    if (!du_att_hold(code, now, &DUATT.seen_at)) return false;
+    if (g_duel_log && (!DUATT.said_at || now >= DUATT.said_at + 5000))
+        DUATT.said_at = now ? now : 1, LOG("[duel] BotW's own A action is up (%s): no \"%s\" prompt (Triangle stays BotW's)\n", du_att_name(DUATT.last), txt);
+    return true;
 }
 // ---- the driving path (sora.c, before rc_tick): the two Triangle prompts. can = Sora stands free on the ground ----
 static void du_input_prompt(uint64_t *press, uint64_t *held, bool can) {
@@ -1312,11 +1393,16 @@ static void du_input_prompt(uint64_t *press, uint64_t *held, bool can) {
                 float d = du_hdist(f, me);
                 if (d <= best && fabsf(f[1] - me[1]) < 3.0f && du_facing(me, fw, f)) best = d, pick = k;
             }
+            if (pick != -1 && du_own_horse_near(now)) pick = -1;  // (s309 duelhorseall; key 0 = false, nothing read)
             if (pick != -1) DU.prompt = 1, DU.prompt_k = pick, txt = "Duel";
         }
     }
     if (!can) DU.idle_since = 0;
     if (!txt) return;
+    if (du_botw_action(now, txt)) {  // (s311 duelprompt: Examine / Talk / Pick up ... up: no prompt, Triangle goes on to BotW as A)
+        if (DU.prompt == 1) DU.prompt = 0;  // ("Accept Duel" keeps prompt 2: his ask still waits; step away or use the command menu)
+        return;
+    }
     DUS.eat_x_until = now + 150;  // (pad_tap: BotW does not get this Triangle as its A)
     if (*press & BTN_CLIMB) {
         *press &= ~(uint64_t)BTN_CLIMB, *held &= ~(uint64_t)BTN_CLIMB;
@@ -1385,12 +1471,14 @@ static bool du_live_key(const char *key, int v) {
         g_duel = v != 0;
         LOG("[duel] duel %d (%s)\n", g_duel, g_duel ? "a Triangle \"Duel\" near a friend, his \"Accept Duel\", the ring, KH2 damage" : "off: no prompt, no answer, no hits");
     } else if (!strcmp(key, "duellog")) g_duel_log = v != 0, LOG("[duel] duellog %d\n", g_duel_log);
-    else if (!strcmp(key, "duelring")) g_du_ring_m = v < 3 ? 3.0f : v > 40 ? 40.0f : (float)v, LOG("[duel] ring radius %.0f m (next duel)\n", g_du_ring_m);
+    else if (!strcmp(key, "duelring")) g_du_ring_m = v < 3 ? 3.0f : v > 30 ? 30.0f : (float)v, LOG("[duel] ring radius %.0f m (next duel)\n", g_du_ring_m);  // s293 user: cap 30 m = what the duel answer carries (1 - 30 m)
     else if (!strcmp(key, "duelringpct")) g_du_ring_pct = v < 5 ? 5 : v > 1000 ? 1000 : v, du_ring_fx_off(), LOG("[duel] ring fx size %d %%\n", g_du_ring_pct);
     else if (!strcmp(key, "duelhorse")) g_du_horse_m = v < 0 ? 0.0f : v > 30 ? 30.0f : (float)v,
                                         LOG("[duel] duelhorse %.0f (%s)\n", g_du_horse_m, g_du_horse_m > 0 ? "no \"Duel\" prompt with a horse this close" : "off: as before");
     else if (!strcmp(key, "duelride")) g_du_ride = v != 0,
                                        LOG("[duel] duelride %d (%s)\n", g_du_ride, g_du_ride ? "no \"Duel\" toward a riding friend / while we ride; a friend's horse puppet is a horse" : "off: as before");
+    else if (!strcmp(key, "duelhorseall")) g_du_horse_all = v != 0,  // (s309)
+                                           LOG("[duel] duelhorseall %d (%s)\n", g_du_horse_all, g_du_horse_all ? "duelhorse also sees GameRomHorse* (your own / the lab's horse) and the Master Cycle" : "off: as before (BotW's enemy list only)");
     else if (!strcmp(key, "duelnear")) g_du_near_m = v < 1 ? 1.0f : v > 30 ? 30.0f : (float)v, LOG("[duel] the Duel prompt within %.0f m\n", g_du_near_m);
     else if (!strcmp(key, "dueltime")) g_du_limit_s = v < 10 ? 10 : v > 3600 ? 3600 : v, LOG("[duel] time limit %d s (next duel)\n", g_du_limit_s);
     else if (!strcmp(key, "duelchase")) g_du_chase = v != 0, LOG("[duel] duelchase %d (an Enemy_* hunting you blocks / ends a duel)\n", g_du_chase);
@@ -1400,6 +1488,11 @@ static bool du_live_key(const char *key, int v) {
     else if (!strcmp(key, "duelfakepow")) g_du_fake_pow = v < 1 ? 1 : v > 1000 ? 1000 : v, LOG("[duel] the pretend friend's Power %d\n", g_du_fake_pow);
     else if (!strcmp(key, "dueldmg")) g_du_dmg_pct = v < 1 ? 1 : v > 1000 ? 1000 : v, LOG("[duel] damage you take in a duel x %d %%\n", g_du_dmg_pct);
     else if (!strcmp(key, "duelrag")) g_du_rag = v != 0, LOG("[duel] duelrag %d (a finisher on you %s)\n", g_du_rag, g_du_rag ? "knocks you down" : "is a normal hit");
+#ifdef NO_MAGNE_190  // (s292 magslam, sora_magslam.h)
+    else if (rh_live_set(key, v)) {}  // (s300 rockhit: magslamrock, rockhitlog)
+    else if (!strcmp(key, "magslamfree")) g_magslam_free = v != 0, g_magslam_free ? (void)0 : rh_off("magslamfree 0"), LOG("[magslam] magslamfree %d (%s)\n", g_magslam_free, g_magslam_free ? "a slam outside a duel knocks a friend down + takes magslamdmg % of his life (never below 1)" : "outside a duel: no hit");
+    else if (!strcmp(key, "magslamdmg")) g_magslam_dmg = v < 0 ? 0 : v > 50 ? 50 : v, LOG("[magslam] magslamdmg %d %% of max life outside a duel (never below 1 left)\n", g_magslam_dmg);
+#endif
     else if (!strcmp(key, "duelfakefin")) g_du_fake_fin = v < 0 ? 0 : v, LOG("[duel] the pretend friend's every %d-th hit is a finisher (0 = none)\n", g_du_fake_fin);
     else if ((!strcmp(key, "duelreflect") && g_du_reflect == (v != 0)) || (!strcmp(key, "duelmagnet") && g_du_magnet == (v != 0)) ||
              (!strcmp(key, "duelthrow") && g_du_throw == (v != 0)) || (!strcmp(key, "duelgod") && g_du_god == (v != 0))) {
@@ -1429,6 +1522,37 @@ static bool du_live_key(const char *key, int v) {
         LOG("[duel] duelfake %d (%s)\n", DU.fake_mode, DU.fake_mode == 1 ? "walk up to it: Triangle = Duel" : DU.fake_mode == 2 ? "it asks you: Triangle = Accept Duel" : "off");
     } else return false;
     return true;
+}
+// (s310 dueldiag) "duel diag": one line per friend with every check of the asker's "Duel" prompt (read-only, no key changes anything).
+// The horse numbers are the scan du_scan just made (duelhorse) and a fresh du_own_horse_scan (duelhorseall; the walk only reads).
+static void du_diag_friends(uint64_t now) {
+    float me[3] = {g_body[0], g_body[1], g_body[2]}, fw[2] = {sinf(S.face), cosf(S.face)}, f[3];
+    int gate = du_gate_now(now, true, false);
+    float puppet = g_du_ride && g_du_horse_m > 0 ? nh_puppet_near(me) : -1.0f;
+    int ride_why = du_ride_block(g_du_ride, g_link_rides != 0, puppet, g_du_horse_m);
+    float own = g_du_horse_all && g_du_horse_m > 0 ? du_own_horse_scan(me) : -1.0f;
+    int n = 0;
+    for (int k = 0; k < NET_MAX_PEERS; k++) {
+        if (!NET.slot[k].used) continue;
+        n++;
+        DuPromptDiag g = {.slot = k + 1, .name = NET.slot[k].p.name[0] ? NET.slot[k].p.name : "?", .slot_ok = net_duel_slot_ok(k), .near_m = g_du_near_m,
+                          .phase = DU_PH_NAME[DU.sm.phase], .gate = DUG_WHY[gate], .horse_m = DU.scan_horse_m, .horse_cap = g_du_horse_m, .ride_why = ride_why,
+                          .own_horse_m = own, .own_on = g_du_horse_all != 0};
+        g.cool_left_s = now < DU.cool_until ? (float)(DU.cool_until - now) / 1000.0f : 0.0f;
+        g.idle_s = DU.idle_since && now >= DU.idle_since ? (float)(now - DU.idle_since) / 1000.0f : 0.0f;
+        g.have_pose = du_peer_feet(k, f, now);
+        if (g.have_pose) {
+            g.dist = du_hdist(f, me), g.dy = f[1] - me[1], g.ang_deg = du_face_angle_deg(me, fw, f);
+            g.flags = du_peer_flags(k), g.bad_flags = (g.flags & (NF_DEAD | NF_LOADING | NF_DUEL | NF_DOWNED)) != 0;
+            g.he_rides = du_ride_skip(g_du_ride, nh_rides(k, now));
+        }
+        char ln[640];
+        du_prompt_diag_fmt(ln, sizeof ln, &g);
+        LOG("%s\n", ln);
+    }
+    if (!n) LOG("[duel] diag: no friend in a slot (nobody to ask)\n");
+    uint32_t att = du_att_scan();  // (s311 duelprompt)
+    LOG("[duel] diag BotW's own A action: %s (%s)\n", att ? du_att_name(att) : "none", att ? "BLOCKS: the duel prompts yield, Triangle stays BotW's" : "ok");
 }
 static bool du_live_line(const char *ln) {
     if (strncmp(ln, "duel ", 5)) return false;
@@ -1460,6 +1584,7 @@ static bool du_live_line(const char *ln) {
                 DMP.on ? DMP.left / KH_FPS : 0.0f, DUM_END_NAME[DMP.why < DUM_END_N ? DMP.why : 0], DMP.why == DUM_END_BREAK ? " by " : "",
                 DMP.why == DUM_END_BREAK ? DUM_BRK_NAME[DMP.brk < DUM_BRK_N ? DMP.brk : 0] : "", DMP.immune_until > now ? (double)(DMP.immune_until - now) / 1000.0 : 0.0,
                 g_du_magnet_lift);
+        du_diag_friends(now);  // (s310)
         net_duel_diag();
     } else LOG("[duel] live: \"%s\"? (duel ask <slot> | accept | decline | end | diag | act <verb>)\n", ln);
     return true;

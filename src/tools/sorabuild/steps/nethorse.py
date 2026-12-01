@@ -4,7 +4,7 @@ lab data folder had them (tools/sorabuild/nethorse/horse_install.py + the s291 h
 
 Step "nethorse": tools/sorabuild/nethorse/horse_bake.py (the CURRENT bake: sorted AS lists + the Coat_* AS of s291) into
 work/nethorse/bake, then every overlay file of the bake into data/overlay/<same path>:
-  overlay/Actor/Pack/OnlineHorse_<actor>.sbactorpack    50 puppets (31 horses, 19 saddles / reins) of the 1.9.0 romfs
+  overlay/Actor/Pack/OnlineHorse_<actor>.sbactorpack    64 puppets (31 horses, 19 saddles / reins, s292: 14 manes) of the 1.9.0 romfs
   overlay/Actor/ActorInfo.product.sbyml                 the romfs' own + one entry per puppet
   overlay/System/Resource/ResourceSizeTable.product.srsizetable   the romfs' own + the puppets' rows
   overlay/horse.txt                                     the DLL's actor -> puppet map
@@ -17,7 +17,7 @@ the step does not exist (not in --list, not run by `all`). Turning it on for the
   1. the build config gets "nethorse": true: tools/installer/installer.py config() (Windows) and tools/installer/linux/install.sh
      (the config.json it writes, Deck), and any other config that builds a package's data (the Melty build);
   2. the lines of nethorse/targets.txt are appended to targets.txt (the player's verify then checks them);
-  3. both manifests take the 53 files (a build of this step from the 1.9.0 romfs, checked against a reference data folder):
+  3. both manifests take the 67 files (a build of this step from the 1.9.0 romfs, checked against a reference data folder):
        python -E -P verify.py --out <built data> --ref <reference data> --targets nethorse/targets.txt --group nethorse \
            --manifest manifest.thispc.json --merge          (and the same with manifest.deck.json, after a Deck build check)
   test_nethorse_step.py checks both states (off: nothing anywhere; on: everything consistent).

@@ -130,14 +130,76 @@ static inline bool no_rec_near(const float ref[3], const float m[12]) { return n
 // within NO_REC_MAX_M of that one (a jump inside a stream = refused); the first record of a stream (none passed for NO_GAP_MS)
 // must be within NO_FAR of our copy (the distance his records are matched to ours at all; ours = NULL: unreadable = refused).
 // A refused record does not keep the stream going: after NO_GAP_MS of refusals the next one is a first record again.
+// (s298, review 3 S2) the step inside a stream has a time: NO_REC_MAX_M per NO_REC_STEP_MS since his last record that passed
+// (at most NO_REC_MAX_M): 100 records in one ms no longer walk an object 1 km (0 ms = 0 m: a bunched copy is refused, the next
+// one is measured from the last that passed). 10 m / 50 ms = 200 m/s, far above a real fall (GUESS, as NO_REC_MAX_M).
+#define NO_REC_STEP_MS 50
+static inline float no_rec_step_m(uint64_t dt_ms) {
+    return dt_ms >= NO_REC_STEP_MS ? NO_REC_MAX_M : NO_REC_MAX_M * (float)dt_ms / (float)NO_REC_STEP_MS;
+}
 typedef struct { float p[3]; uint64_t at; } NoRxNear;  // (his last record that passed, when: 0 = none)
 static inline bool no_rec_take(NoRxNear *s, uint64_t now, const float *ours, const float m[12], bool *in_stream) {
     bool stream = s->at && now >= s->at && now - s->at <= NO_GAP_MS;
     if (in_stream) *in_stream = stream;
-    bool ok = stream ? no_rec_within(s->p, m, NO_REC_MAX_M) : ours && no_rec_within(ours, m, NO_FAR);
+    bool ok = stream ? no_rec_within(s->p, m, no_rec_step_m(now - s->at)) : ours && no_rec_within(ours, m, NO_FAR);
     if (ok) s->p[0] = m[3], s->p[1] = m[7], s->p[2] = m[11], s->at = now ? now : 1;
     return ok;
 }
+// (s298, review 3 S2) "he holds it" (a HELD record / netshots_friend_holds) is believed only while the object is within
+// Magnesis reach of HIS Sora as we draw him (BotW's Magnesis reaches about 20 m; + a margin: GUESS); his Sora not drawn = not held.
+#define NO_HELD_REACH_M 30.0f
+static inline bool no_held_near(const float *his_feet, const float m[12]) { return his_feet && no_rec_within(his_feet, m, NO_HELD_REACH_M); }
+// (s300, review 4 L1 / review 3 S8) his drawn feet as the HELD / push gate believes them. His SNAP feet are taken while they
+// move at most NO_FEET_MPS (+ NO_FEET_SLACK_M) from the last believed place; a bigger jump (fast travel, a warp, a respawn, back
+// from another area, his first sight) is believed only once a new track has run that long without a jump of its own:
+// NO_FEET_SETTLE_MS (his Sora is drawn at the new place all that time). The step is figured from at most NO_FEET_DT_MS, so a
+// long silence (hidden, not drawn) is no free jump. -> false = nothing believed yet (= his Sora not drawn: no HELD, no push).
+// NO_FEET_MPS 40 = GUESS (above a horse's gallop, a glide with an updraft, a long fall); 3 s = GUESS (a fast travel's own load).
+#define NO_FEET_MPS 40.0f
+#define NO_FEET_SLACK_M 0.5f
+#define NO_FEET_DT_MS 1000u
+#define NO_FEET_SETTLE_MS 3000u
+typedef struct { float t[3], c[3]; uint64_t at, t_at, c_at; bool have, cand; } NoFeetTrk;
+static inline bool no_feet_take(NoFeetTrk *s, const float raw[3], uint64_t now, float out[3]) {
+    uint64_t dt = s->at && now > s->at ? now - s->at : 0;
+    if (dt > NO_FEET_DT_MS) dt = NO_FEET_DT_MS;
+    float step = NO_FEET_MPS * (float)dt * 0.001f + NO_FEET_SLACK_M;
+    bool fin = isfinite(raw[0]) && isfinite(raw[1]) && isfinite(raw[2]);
+    if (fin) {
+        float dx = raw[0] - s->t[0], dy = raw[1] - s->t[1], dz = raw[2] - s->t[2];
+        if (s->have && dx * dx + dy * dy + dz * dz <= step * step) {
+            memcpy(s->t, raw, sizeof s->t), s->t_at = now, s->cand = false;  // (his believed track goes on)
+        } else {
+            float cx = raw[0] - s->c[0], cy = raw[1] - s->c[1], cz = raw[2] - s->c[2];
+            if (!s->cand || cx * cx + cy * cy + cz * cz > step * step) s->cand = true, s->c_at = now;  // (a new track starts here)
+            memcpy(s->c, raw, sizeof s->c);
+            if (now >= s->c_at && now - s->c_at >= NO_FEET_SETTLE_MS)
+                memcpy(s->t, s->c, sizeof s->t), s->t_at = now, s->have = true, s->cand = false;
+        }
+    }
+    if (s->have && now >= s->t_at && now - s->t_at > NO_FEET_SETTLE_MS) s->have = false;  // (neon F1: stale believed place expires)
+    s->at = now ? now : 1;
+    if (s->have) memcpy(out, s->t, sizeof s->t);
+    return s->have;
+}
+// (s298, review 3 S2) the push out of a friend's Magnesis object is capped per friend: NO_PUSH_MPS metres a second, at most
+// NO_PUSH_BURST_M at once (GUESS: a real swing pushes Link out in a few frames; a made-up hold beside him each frame moves him
+// 1 m/s at most, not 30). push[2] is cut to what is left; -> false = nothing left (no push this frame).
+#define NO_PUSH_MPS 1.0f
+#define NO_PUSH_BURST_M 1.0f
+typedef struct { float left; uint64_t at; } NoPushCap;
+static inline bool no_push_cap(NoPushCap *c, uint64_t now, float push[2]) {
+    if (!c->at || now < c->at) c->left = NO_PUSH_BURST_M;
+    else c->left += NO_PUSH_MPS * (float)(now - c->at) * 0.001f;
+    if (c->left > NO_PUSH_BURST_M) c->left = NO_PUSH_BURST_M;
+    c->at = now ? now : 1;
+    float d = sqrtf(push[0] * push[0] + push[1] * push[1]);
+    if (!(d > 0.0f) || !(c->left > 0.0f)) return false;  // (NaN = no push)
+    if (d > c->left) push[0] *= c->left / d, push[1] *= c->left / d, d = c->left;
+    c->left -= d;
+    return true;
+}
+
 // (s290 rv3fix, review 3 #4) NET_OBJS' seq per sender slot: one NetEsSeen (net_esseq_fresh, as ESYNC / shots). The two packets of a
 // tick ride two lanes and hold different objects, and an object's REST record is sent once, so a stale packet is not dropped whole:
 // no_rx_rec says, per kind-1 record, whether the object was already heard of in a NEWER (or this) packet (-> drop it) or not
@@ -174,6 +236,27 @@ static inline bool no_ours(NoOwn *o, uint64_t now, float moved, bool held_by_him
     if (!o->sending) return false;
     if (++o->still >= NO_STILL) o->sending = false;
     return true;
+}
+
+// (s292 magslam, netmaghold: the tug of war of the s292v lab) one 20 Hz sample of an object OUR Magnesis holds now: it is ours
+// whatever came before. A follow of a friend's ends (no hold, no "his" / quiet time), and our record goes out every sample (also
+// while it hangs still: the friend's game keeps it where we hold it; the record carries NORF_HELD). -> true = it was his until now
+// (we followed him / his hold time ran): the glue's one log line
+static inline bool no_mine_held(NoOwn *o, uint64_t now) {
+    bool was_his = o->hold > 0 || now < o->his_until || now < o->quiet_until;
+    o->hold = 0, o->his_until = 0, o->quiet_until = 0;
+    if (!o->sending) o->sending = true, o->send_t = now;
+    o->still = 0;
+    return was_his;
+}
+// (s292 magslam, netmagbrk) how a friend's object is followed here: through its body (velocities, the PR's way), put at his
+// place once his rests (a breakable: s289 objs fix, an old barrel broke through its body), or (netmagbrk) a breakable he holds
+// with Magnesis (his_held: a HELD record within NO_HELD_MS) WARPED to his place every frame (BotW's setMtx: no velocity, so no
+// impact that breaks it; the s292g lab: an iron crate he swung stayed on the ground here)
+enum { NOFM_BODY = 0, NOFM_PUT = 1, NOFM_WARP = 2 };
+static inline int no_fol_mode(bool fragile, bool brkfol, bool magbrk, bool his_held) {
+    if (!fragile || brkfol) return NOFM_BODY;
+    return magbrk && his_held ? NOFM_WARP : NOFM_PUT;
 }
 
 // every frame: -> 0 nothing, 1 take it towards his place (through its body), 2 the same, the hold's last frame (then: put it
@@ -472,7 +555,8 @@ static inline bool nm_step(const float cur[12], const float want[12], float max_
 #define NH_FRESH_MS 600      // a friend's horse record this recent = he rides (netbump leaves him alone)
 #define NH_GONE_MS 1500      // no record of a part this long: his puppet of it is put away (his pool)
 #define NH_PARTS 3           // the horse, its saddle, its reins
-#define NH_MAP_N 64
+#define NH_MAP_N 64          // (the names a mapping keeps for its requests: sora_net_horse.h NhShared, its size: keep)
+#define NH_MAP_CAP 96        // (s292 mane: horse.txt lines read: 49 horses / tack + 14 manes in the 1.9.0 bake)
 
 // a horse one rides (PR: GameRomHorse*, not the saddles / reins; the Master Cycle)
 static inline bool nh_horse(const char *n) {
@@ -526,11 +610,11 @@ static inline uint32_t nh_rm_wait_ms(int n) {
 
 // the bake's horse.txt ("GameRomHorse12=OnlineHorse_GameRomHorse12" a line): which puppet stands for which horse
 typedef struct { uint32_t h; char online[48]; } NhMapEnt;
-typedef struct { NhMapEnt e[NH_MAP_N]; int n; } NhMap;
+typedef struct { NhMapEnt e[NH_MAP_CAP]; int n; } NhMap;
 static inline int nh_map_parse(const char *text, NhMap *m) {
     memset(m, 0, sizeof *m);
     const char *s = text;
-    while (s && *s && m->n < NH_MAP_N) {
+    while (s && *s && m->n < NH_MAP_CAP) {
         const char *e = s;
         while (*e && *e != '\n') e++;
         const char *eq = s;
@@ -593,6 +677,89 @@ static inline bool nh_coat_name(uint8_t coat, char out[16]) {
     int f = (coat - 1) / NH_COAT_FRAMES, fr = (coat - 1) % NH_COAT_FRAMES;
     memcpy(out, "Coat_", 5);
     out[5] = NHC_LETTER[f], out[6] = '_', out[7] = (char)('0' + fr / 10), out[8] = (char)('0' + fr % 10), out[9] = 0;
+    return true;
+}
+// (s292 rdoc) the coat byte -> its frame (the Horse's +0xb78: what the DLL sets on the puppet's slot-4 AS); -1 = not known
+static inline int nh_coat_frame(uint8_t coat) {
+    if (!coat || coat > NHC_N * NH_COAT_FRAMES) return -1;
+    return (coat - 1) % NH_COAT_FRAMES;
+}
+
+// (s292 mane, live nethorsemane) what else makes a horse look like itself (s292 RenderDoc lab: the puppet's body coat was right;
+// it had no mane / tail and always drew its legs' Foot mesh + horseshoes). VERIFIED in BotW 1.9.0 code (Ghidra, static):
+// - the Horse plays "Horseshoe" (0x71016071aa) in AnmTarget 0 slot 3 and sets its frame (0x71014a2424) to 1, or 0 when actor
+//   +0xb74 has bit 4 (set in the horse's init after it made its saddle / reins: GUESS a tacked horse); "Foot_Visibility"
+//   (0x710164c542) in slot 5 at frame +0xb7c (rolled once 0..the AS's frame count while < 0), frame 0 for its two special
+//   types (the Epona / Zelda coat AS). Both AS = one bone-visibility clip (Horse_Link_Horseshoe / Horse_Link_Foot, Rate 0).
+// - the mane + tail are another actor, Horse_Link_Mane_XX (cloth physics), made in the horse's init: its name from the map
+//   parameter HorseManeName, else by the horse's type (0x71011bc1dc: Mane / Mane_00L / Mane_01 and their _Reduction). The horse
+//   links its main mane at +0x850 and the _Reduction one at +0x840 and wakes one of them each frame (0x71011a7678: rider
+//   state; GUESS which is shown when). The mane plays Collar / Collar_Impatient / Collar_EponaHorse / Collar_ZeldaHorse (mane
+//   AS list, Rate 0) and copies the horse's slot-4 frame (0x71014a21dc: its coat frame) = the same coat colours.
+// The sender reads them (sora_net_horse.h), the record carries them (sora_net_proto.h NET_HORSE_X), the friend's puppet plays the
+// two AS in slots 3 / 5 at those frames and gets a mane puppet (OnlineHorse_Horse_Link_Mane_XX, horse_bake.py) with the mane's
+// collar AS ("ManeCoat_<D|T|E|Z>", slot 1) at the coat frame.
+#define NH_SHOE_SLOT 3
+#define NH_FOOT_SLOT 5
+#define NH_FLAGS_OFF 0xb74   // (u16: bit 4 = the Horseshoe frame 0)
+#define NH_FOOT_OFF 0xb7c    // (int32: the Foot_Visibility frame)
+#define NH_MANE_LINK 0x850   // (the main mane's actor link; +0x840 the _Reduction one: 0x71011a7678)
+#define NH_MANE_RLINK 0x840
+#define NH_MANE_COAT_SLOT 1  // (the mane puppet: slot 0 = the horse's AS (its body bones), slot 1 = its collar AS)
+#define NH_VIS_FRAMES 8      // (Foot 2 frames, Horseshoe 1: a byte above this = a bad value, not used)
+#define NH_MANE_N 14
+static const char *const NH_MANES[NH_MANE_N] = {  // (the romfs' Horse_Link_Mane* but the _Grabbed ones; the bake's list: keep the order)
+    "Horse_Link_Mane", "Horse_Link_Mane_Reduction", "Horse_Link_Mane_00L", "Horse_Link_Mane_00L_Reduction", "Horse_Link_Mane_01",
+    "Horse_Link_Mane_01_Reduction", "Horse_Link_Mane_02", "Horse_Link_Mane_03", "Horse_Link_Mane_04", "Horse_Link_Mane_05",
+    "Horse_Link_Mane_06", "Horse_Link_Mane_07", "Horse_Link_Mane_08", "Horse_Link_Mane_09"};
+// a mane actor's name -> the record's byte (1 + index), 0 = not one of ours
+static inline uint8_t nh_mane_byte(const char *name) {
+    for (int i = 0; name && i < NH_MANE_N; i++)
+        if (!strcmp(name, NH_MANES[i])) return (uint8_t)(i + 1);
+    return 0;
+}
+static inline const char *nh_mane_name(uint8_t b) { return b >= 1 && b <= NH_MANE_N ? NH_MANES[b - 1] : NULL; }
+// which mane the horse shows: 0 the main (+0x850), 1 the _Reduction (+0x840), -1 none. An awake one (actor +0x74 & 0x3c00 == 0:
+// no sleep reason, as 0x71015161dc wakes it: GUESS that the other one sleeps = is not drawn); neither / both: the main
+static inline int nh_mane_pick(bool main_ok, bool main_awake, bool red_ok, bool red_awake) {
+    if (main_ok && main_awake && !(red_ok && red_awake)) return 0;
+    if (red_ok && red_awake && !(main_ok && main_awake)) return 1;
+    return main_ok ? 0 : red_ok ? 1 : -1;
+}
+// the Foot_Visibility byte: slot5 = the AS in the horse's slot 5 (none = not known), family = its coat family (Epona / Zelda: 0)
+static inline uint8_t nh_foot_byte(const char *slot5, int family, int32_t b7c) {
+    if (!slot5 || strcmp(slot5, "Foot_Visibility")) return 0;
+    int fr = family == NHC_EPONA || family == NHC_ZELDA ? 0 : b7c;
+    return fr >= 0 && fr < NH_VIS_FRAMES ? (uint8_t)(fr + 1) : 0;
+}
+// the Horseshoe byte: slot3 = the AS in its slot 3; flags = its u16 at +0xb74
+static inline uint8_t nh_shoe_byte(const char *slot3, uint16_t flags) {
+    if (!slot3 || strcmp(slot3, "Horseshoe")) return 0;
+    return (flags & 4) ? 1 : 2;
+}
+// one AS a puppet should wear (what = its value: a coat byte, foot << 8 | shoe): played once per (actor, id, what), refused ones
+// asked again later (max_fails at most), a worn one's frame set again every NH_REASSERT_MS (GUESS: guards a frame lost after the
+// fresh puppet's model binds; s292a's D_10 picture). -> 0 nothing now, 1 worn: set its frame again, 2 play it
+#define NH_REASSERT_MS 1000
+typedef struct { uint64_t actor, at; uint32_t id; uint16_t what; uint8_t fails; bool worn; } NhWear;
+static inline int nh_wear_due(NhWear *w, uint64_t actor, uint32_t id, uint16_t what, uint64_t now, int max_fails) {
+    if (w->actor != actor || w->id != id || w->what != what) memset(w, 0, sizeof *w), w->actor = actor, w->id = id, w->what = what;
+    if (now < w->at) return 0;
+    if (w->worn) return 1;
+    return w->fails < max_fails ? 2 : 0;
+}
+static inline void nh_wear_done(NhWear *w, bool ok, uint64_t now, uint64_t retry_ms) {
+    if (ok) w->worn = true, w->fails = 0, w->at = now + NH_REASSERT_MS;
+    else w->fails = (uint8_t)(w->fails < 255 ? w->fails + 1 : 255), w->at = now + retry_ms;
+}
+// a foot / shoe byte -> its frame, -1 = not known
+static inline int nh_vis_frame(uint8_t b) { return b >= 1 && b <= NH_VIS_FRAMES ? b - 1 : -1; }
+// the coat byte -> the mane puppet's collar AS ("ManeCoat_D": the bake's copies of the mane's Collar AS by family); false = not known
+static inline bool nh_mane_coat_name(uint8_t coat, char out[16]) {
+    out[0] = 0;
+    if (!coat || coat > NHC_N * NH_COAT_FRAMES) return false;
+    memcpy(out, "ManeCoat_", 9);
+    out[9] = NHC_LETTER[(coat - 1) / NH_COAT_FRAMES], out[10] = 0;
     return true;
 }
 

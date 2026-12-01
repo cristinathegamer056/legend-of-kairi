@@ -210,6 +210,17 @@ def unit():
     check(m is not None and "".join(m.groups()) == hb.COAT_ORDER, "COAT_ORDER = sora_net_objs_core.h NHC_LETTER")
     m = re.search(r"#define NH_COAT_FRAMES (\d+)", core)
     check(m is not None and int(m.group(1)) == hb.COAT_FRAMES, "COAT_FRAMES = NH_COAT_FRAMES")
+    # (s292 mane) the manes' order is the record's byte: the bake and the DLL must agree
+    m = re.search(r"NH_MANES\[NH_MANE_N\] = \{(.*?)\};", core, re.S)
+    core_manes = tuple(re.findall(r'"([^"]+)"', m.group(1))) if m else ()
+    check(core_manes == hb.MANES, "MANES = sora_net_objs_core.h NH_MANES, same order (%d)" % len(core_manes))
+    m = re.search(r"#define NH_MANE_N (\d+)", core)
+    check(m is not None and int(m.group(1)) == len(hb.MANES), "NH_MANE_N = len(MANES)")
+    m = re.search(r"#define NH_MAP_CAP (\d+)", core)
+    check(m is not None and int(m.group(1)) >= 64 + len(hb.MANES), "NH_MAP_CAP holds the s289 64 + the manes")
+    check(all(hb.name_ok(hb.PREFIX + n) for n in hb.MANES), "every mane puppet's name fits (<= %d)" % hb.NAME_MAX)
+    horse_h = open(os.path.join(HERE, "..", "..", "..", "runtime", "sora_net_horse.h"), encoding="utf-8").read()
+    check(hb.VIS_AS == ("Foot_Visibility", "Horseshoe") and all('"%s"' % n in horse_h for n in hb.VIS_AS), "VIS_AS: the names the DLL plays")
 
 
 def romfs(r, out):
@@ -242,6 +253,27 @@ def romfs(r, out):
                 if any(hb.bot_find(d2, n) != i for i, n in enumerate(d2)):
                     bad.append(fn)
     check(not bad, "every baked AS list: BotW's lookup finds all its AS %s" % bad)
+    # (s292 mane) the horse's Foot_Visibility / Horseshoe as they are; a mane puppet per MANES with its collar AS + anim resources
+    src = oead.Sarc(oead.yaz0.decompress(open(os.path.join(r, "Actor", "Pack", "GameRomHorse01.sbactorpack"), "rb").read()))
+    for nm, fn in (("Foot_Visibility", "Horse_Link_Foot_Visibility"), ("Horseshoe", "Horse_Link_Horseshoe")):
+        check(nm in defs and bytes(s.get_file("Actor/AS/OE_%s.bas" % fn).data) == bytes(src.get_file("Actor/AS/%s.bas" % fn).data),
+              "GameRomHorse01 puppet: %s = the horse's own %s.bas, byte for byte" % (nm, fn))
+    hmap = open(os.path.join(out, "horse.txt"), encoding="ascii").read().split()
+    check(all("%s=%s%s" % (mn, hb.PREFIX, mn) in hmap for mn in hb.MANES), "horse.txt: a line per mane (%d)" % len(hb.MANES))
+    s3 = oead.Sarc(oead.yaz0.decompress(open(os.path.join(out, "Actor", "Pack", "OnlineHorse_Horse_Link_Mane_09.sbactorpack"), "rb").read()))
+    l3 = hb.pio(bytes(s3.get_file("Actor/ASList/OnlineHorse_Horse_Link_Mane_09.baslist").data))
+    d3 = [str(o.params["Name"].v) for o in l3.lists["ASDefines"].objects.values()]
+    res = [str(o.params["Anim"].v) for o in l3.lists["AddReses"].objects.values()]
+    check(all(("ManeCoat_" + f) in d3 for f in "DTEZ") and "Wait" in d3 and "Move_Gear4" in d3, "Mane_09 puppet: ManeCoat_D/T/E/Z + the horse's Wait / Move_Gear4")
+    check(res == ["Horse_Link_Animation", "Horse_Link_Mane", "Horse_Link_Mane_Animation"], "Mane_09 puppet: anim resources %r" % res)
+    ml3 = hb.pio(bytes(s3.get_file("Actor/ModelList/OnlineHorse_Horse_Link_Mane_09.bmodellist").data))
+    folder = str(ml3.lists["ModelData"].lists["ModelData_0"].objects["Base"].params["Folder"].v)
+    slots = int(ml3.lists["AnmTarget"].lists["AnmTarget_0"].objects["Base"].params["NumASSlot"].v)
+    check(folder == "Horse_Link_Mane_09" and slots >= 2, "Mane_09 puppet: its own model (%s), AnmTarget_0 %d slots (0 the horse AS, 1 the collar)" % (folder, slots))
+    info = oead.byml.from_binary(oead.yaz0.decompress(open(os.path.join(out, "Actor", "ActorInfo.product.sbyml"), "rb").read()))
+    names_i = {str(x["name"]) for x in info["Actors"]}
+    check(all(hb.PREFIX + mn in names_i for mn in hb.MANES), "ActorInfo: an entry per mane puppet")
+    check(len(hmap) <= 96, "horse.txt: %d lines <= NH_MAP_CAP (an s289-s292 DLL reads 64: %s)" % (len(hmap), "fits" if len(hmap) <= 64 else "the last ones are lost there"))
 
 
 def main():

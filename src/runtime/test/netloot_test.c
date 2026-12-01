@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "sora_net_loot.h"
+#include "sora_chestnear.h"  // (s309 chest: its pure part; the glue comes with sora_net_loot.h's NET_LOOT_GLUE)
 
 static int fails, runs;
 #define CHECK(c) do { runs++; if (!(c)) { fails++; printf("  FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -26,6 +27,13 @@ static void test_names(void) {
     CHECK(!lt_is_loot("Enemy_Bokoblin_Junior") && !lt_is_loot("Obj_TreeApple") && !lt_is_loot("Armor_001_Head") && !lt_is_loot(NULL));
     // (s289 review3 #1/#2: the receive side refuses these: a chest's flag, an enemy made here from a friend's packet)
     CHECK(!lt_is_loot("TBox_Field_Stone") && !lt_is_loot("Enemy_Lynel_Dark") && !lt_is_loot("") && !lt_is_loot("Item"));
+    // (s292 mpsec) the Master Sword's forms + the Bow of Light: never made from a packet; their neighbours still are
+    CHECK(!lt_is_loot("Weapon_Sword_070") && !lt_is_loot("Weapon_Sword_071") && !lt_is_loot("Weapon_Sword_072") && !lt_is_loot("Weapon_Bow_071"));
+    // (s293 lootnames, from 1.9.0 ActorInfo: Important-tagged + the sleeping / true-form Master Sword, amiibo + cooking pot actors)
+    CHECK(!lt_is_loot("Weapon_Sword_056") && !lt_is_loot("Weapon_Sword_080") && !lt_is_loot("Weapon_Sword_081"));
+    CHECK(!lt_is_loot("Item_Amiibo") && !lt_is_loot("Item_Amiibo_DropTable_003") && !lt_is_loot("Item_CookSet") && !lt_is_loot("Item_CookSet_PanOnly"));
+    CHECK(lt_is_loot("Weapon_Sword_055") && lt_is_loot("Weapon_Sword_502") && lt_is_loot("Weapon_Bow_072") && lt_is_loot("Item_Cook_A_01"));
+    CHECK(lt_is_loot("Weapon_Sword_073") && lt_is_loot("Weapon_Sword_0701") && lt_is_loot("Weapon_Sword_007") && lt_is_loot("Weapon_Bow_070"));
     CHECK(lt_drop_class("Item_Enemy_01", false) && lt_drop_class("Item_Meat_01", false) && lt_drop_class("PutRupee", false));
     CHECK(!lt_drop_class("Weapon_Sword_001", false) && lt_drop_class("Weapon_Sword_001", true) && !lt_drop_class("Item_Ore_A", false));
     CHECK(!lt_drop_class(NULL, false) && lt_drop_class(NULL, true));
@@ -117,6 +125,75 @@ static void test_kind(void) {
     CHECK(lt_tie(2, 1, true) == LTT_RETRACT_OURS && lt_tie(1, 2, true) == LTT_DELAY_THEIRS && lt_tie(1, 2, false) == LTT_NONE && lt_tie(2, 1, false) == LTT_NONE);
 }
 
+// (s309 kwloot) killworld holds the kill: a death that would be "ours" waits (HELD); nothing else changes; not held = as before
+static void test_kind_kw(void) {
+    uint64_t now = 100000;
+    for (int k = LTD_OWN; k <= LTD_OLD; k++) CHECK(lt_death_kind_kw(false, 7, k) == k);  // (killworld 0 / not held: unchanged)
+    CHECK(lt_death_kind_kw(true, 7, LTD_OWN) == LTD_HELD);
+    CHECK(lt_death_kind_kw(true, 7, LTD_REMOTE) == LTD_REMOTE && lt_death_kind_kw(true, 7, LTD_OLD) == LTD_OLD);  // (his packet / an old kill: known)
+    CHECK(lt_death_kind_kw(true, 0, LTD_OWN) == LTD_OWN);  // (a spawned enemy: this game's only)
+    // the gap case: held, no packet, not on the list -> lt_death_kind says ours, the held kind defers it
+    CHECK(lt_death_kind_kw(true, 7, lt_death_kind(7, now, 0, 0, false, 0)) == LTD_HELD);
+    // the verdicts lt_held_settle reads: his packet came (peek + the list as his) / time up (credited ours, fresh)
+    CHECK(lt_death_kind(7, now + 300, now + 300, 2, true, (int64_t)now + 300) == LTD_REMOTE);
+    CHECK(lt_death_kind(7, now + 2000, 0, 1, true, (int64_t)now + 2000) == LTD_OWN);
+    // a held watch: matched like any (its drops wait), and it counts as "ours may be" for the tie rule on a friend's ADD
+    LtDeath d[2];
+    memset(d, 0, sizeof d);
+    float p[3] = {0, 0, 0}, q[3] = {2, 0, 0};
+    int a = lt_death_start(d, 2, p, 0xa0, 0x777, LTD_HELD, now);
+    CHECK(a == 0 && d[0].kind == LTD_HELD && lt_death_match(d, 2, q, 5, now + 10, now + 100) == 0);
+    CHECK(lt_death_own_until(d, 2, 0x777, now + 100) == now + LT_DEATH_MS);
+    d[0].kind = LTD_REMOTE;
+    CHECK(lt_death_own_until(d, 2, 0x777, now + 100) == 0);
+    // (s309 review 1) a HELD watch's verdict: an own kill on the list is its own time-up credit, however late the look: never OLD
+    CHECK(lt_held_verdict(LTD_OLD) == LTD_OWN && lt_held_verdict(LTD_OWN) == LTD_OWN && lt_held_verdict(LTD_REMOTE) == LTD_REMOTE);
+    CHECK(lt_held_verdict(lt_death_kind(7, now + 6000, 0, 1, true, (int64_t)now)) == LTD_OWN);  // (credited, the look 6 s later)
+    // (s309 review 2) picked-up waiting drops: found by enemy + name while fresh, the oldest goes when full
+    static LtOwed o[3];
+    int no = 0;
+    memset(o, 0, sizeof o);
+    CHECK(lt_owed_find(o, no, 0x777, "Item_Enemy_00", now) < 0);
+    lt_owed_add(o, &no, 3, 0x777, "Item_Enemy_00", now);
+    lt_owed_add(o, &no, 3, 0, "Item_Enemy_00", now);  // (hid 0: nothing)
+    CHECK(no == 1 && lt_owed_find(o, no, 0x777, "Item_Enemy_00", now + LT_OWED_MS) == 0);
+    CHECK(lt_owed_find(o, no, 0x777, "Item_Enemy_01", now) < 0 && lt_owed_find(o, no, 0x778, "Item_Enemy_00", now) < 0);
+    CHECK(lt_owed_find(o, no, 0x777, "Item_Enemy_00", now + LT_OWED_MS + 1) < 0 && lt_owed_find(o, no, 0x777, "Item_Enemy_00", now - 1) < 0);
+    lt_owed_add(o, &no, 3, 0x777, "Item_Enemy_01", now + 1), lt_owed_add(o, &no, 3, 0x777, "Item_Enemy_02", now + 2);
+    lt_owed_add(o, &no, 3, 0x779, "Item_Enemy_03", now + 3);  // (full: the oldest (Item_Enemy_00) goes)
+    CHECK(no == 3 && lt_owed_find(o, no, 0x777, "Item_Enemy_00", now + 5) < 0 && lt_owed_find(o, no, 0x779, "Item_Enemy_03", now + 5) >= 0);
+    int k = lt_owed_find(o, no, 0x777, "Item_Enemy_01", now + 5);
+    lt_owed_del(o, &no, k);
+    CHECK(no == 2 && lt_owed_find(o, no, 0x777, "Item_Enemy_01", now + 5) < 0 && lt_owed_find(o, no, 0x777, "Item_Enemy_02", now + 5) >= 0);
+}
+
+// (s292 udpfollow, netlootcatch) a friend's kill known only from his catch-up list: ours stay when none of its drops are listed
+static void test_catch(void) {
+    static LtList L;
+    memset(&L, 0, sizeof L);
+    NetLootAdd a = mkadd(0x05000001u, 0xa9c0055bu, NLK_DROP, "Item_Enemy_00", 0, 0, 0), f = mkadd(0x05000002u, 0x1234u, NLK_FELL, "Item_Enemy_01", 0, 0, 0);
+    lt_add(&L, &a, 1000, NULL), lt_add(&L, &f, 1000, NULL);
+    CHECK(lt_has_src(&L, 0xa9c0055bu) && !lt_has_src(&L, 0x1234u) && !lt_has_src(&L, 0) && !lt_has_src(&L, 0x777u));  // (a fell item is no drop of it)
+    uint64_t st = 50000;
+    // key off: always as before (removed)
+    CHECK(lt_catch_rule(false, true, false, st, st + 10 * LT_CATCH_WAIT_MS) == LTC_REMOVE);
+    // not a catch-up kill (a fresh NET_EDMG one) or its drops listed: removed (his come)
+    CHECK(lt_catch_rule(true, false, false, st, st + LT_CATCH_WAIT_MS) == LTC_REMOVE);
+    CHECK(lt_catch_rule(true, true, true, st, st + LT_CATCH_WAIT_MS) == LTC_REMOVE);
+    // a catch-up kill, nothing listed: wait LT_CATCH_WAIT_MS after the watch began, then ours
+    CHECK(lt_catch_rule(true, true, false, st, st) == LTC_WAIT && lt_catch_rule(true, true, false, st, st + LT_CATCH_WAIT_MS - 1) == LTC_WAIT);
+    CHECK(lt_catch_rule(true, true, false, st, st + LT_CATCH_WAIT_MS) == LTC_KEEP);
+    // his list came while we waited: removed after all
+    CHECK(lt_catch_rule(true, true, lt_has_src(&L, 0xa9c0055bu), st, st + 100) == LTC_REMOVE);
+    // taken off the list (picked up by someone): no longer listed = ours stay (the known edge: see the report)
+    CHECK(lt_take(&L, a.gid, NULL) && !lt_has_src(&L, 0xa9c0055bu));
+    LtDeath d[2];
+    memset(d, 0, sizeof d);
+    float p[3] = {1, 2, 3};
+    int k = lt_death_start(d, 2, p, 0x1000, 0xa9c0055bu, LTD_REMOTE, st);
+    CHECK(k >= 0 && !d[k].catchup);  // (lt_death_start clears it: the glue sets it)
+}
+
 static void test_deaths(void) {
     LtDeath d[4];
     memset(d, 0, sizeof d);
@@ -204,8 +281,9 @@ static void test_ring_pick(void) {
     float link[3] = {10, 5, 10};
     CHECK(lt_at_link((float[3]){10.5f, 5, 11}, link) && lt_at_link((float[3]){10, 4.1f, 10}, link) && lt_at_link((float[3]){10, 7.4f, 10}, link));
     CHECK(!lt_at_link((float[3]){11.2f, 5, 11.2f}, link) && !lt_at_link((float[3]){10, 3.9f, 10}, link) && !lt_at_link((float[3]){10, 7.6f, 10}, link));
-    CHECK(lt_pick(true, true, 1e6f) == LTP_PICKED && lt_pick(true, false, 0) == LTP_THERE && lt_pick(false, false, 3.9f * 3.9f) == LTP_PICKED);
-    CHECK(lt_pick(false, false, 4.1f * 4.1f) == LTP_GONE);
+    CHECK(lt_pick(true, true, 1e6f, false) == LTP_PICKED && lt_pick(true, false, 0, false) == LTP_THERE && lt_pick(false, false, 3.9f * 3.9f, false) == LTP_PICKED);
+    CHECK(lt_pick(false, false, 4.1f * 4.1f, false) == LTP_GONE);
+    CHECK(lt_pick(false, false, 1.0f, true) == LTP_GONE && lt_pick(true, true, 1.0f, true) == LTP_PICKED);
     CHECK(lt_map_picked(true, true, 1e6f, true) && !lt_map_picked(true, false, 0, false) && lt_map_picked(false, false, 3.4f * 3.4f, false));
     CHECK(!lt_map_picked(false, false, 3.4f * 3.4f, true) && !lt_map_picked(false, false, 3.6f * 3.6f, false));
 }
@@ -327,6 +405,30 @@ static void test_gdt(void) {
     CHECK(!lt_gdt_find(f_rd, A(0), 30));
     g_bad = 0;
     CHECK(lt_gdt_find(f_rd, A(0), 30) != 0);
+}
+
+// ---- (s309 chest) sora_chestnear.h: what BotW does with an opened chest after a reload, by its revival tag ----
+static void test_chestnear(void) {
+    // every 1.9.0 TBox actor (Actor/Pack, ActorLink Tags; sb/s309/chest/tags.py): RevivalNone = gone once opened
+    const char *gone[] = {"TBox_Field_Enemy", "TBox_Field_Iron", "TBox_Field_Iron_NoReaction", "TBox_Field_Iron_NoReaction_Aoc",
+                          "TBox_Field_Iron_NoReaction_Aoc_long", "TBox_Field_Iron_NoReaction_Collabo", "TBox_Field_Stone",
+                          "TBox_Field_Stone_NoReaction", "TBox_Field_Wood"};
+    const char *stays[] = {"TBox_Dungeon_Iron", "TBox_Dungeon_Iron_050", "TBox_Dungeon_Iron_Hanged", "TBox_Dungeon_Stone",
+                           "TBox_Dungeon_Wood", "TBox_Dungeon_Wood_061", "TBox_Dungeon_Wood_AreaCulling", "TBox_Field_Iron_GodTree"};
+    const char *noflag[] = {"TBox_Field_Gamble", "TBox_Field_Iron_Sandworm", "TBox_Field_Iron_SandwormR"};
+    for (size_t i = 0; i < sizeof gone / sizeof *gone; i++) CHECK(cn_kind(gone[i]) == CN_GONE);
+    for (size_t i = 0; i < sizeof stays / sizeof *stays; i++) CHECK(cn_kind(stays[i]) == CN_STAYS);
+    for (size_t i = 0; i < sizeof noflag / sizeof *noflag; i++) CHECK(cn_kind(noflag[i]) == CN_NOFLAG);
+    CHECK(cn_kind(NULL) == CN_NONE && cn_kind("") == CN_NONE && cn_kind("TBox") == CN_NONE && cn_kind("Item_Plant_A") == CN_NONE);
+    CHECK(cn_kind("OctObj_Stone_TBox") == CN_NONE && cn_kind("Obj_TBox_Field_Wood") == CN_NONE);  // (a TBox_ prefix only)
+    CHECK(cn_kind("TBox_Dungeon_New") == CN_STAYS && cn_kind("TBox_Field_New") == CN_GONE && cn_kind("TBox_Other") == CN_NOFLAG);  // (GUESS rule)
+    CHECK(!strcmp(cn_kind_txt(CN_GONE), "gone") && !strcmp(cn_kind_txt(CN_STAYS), "stays") && !strcmp(cn_kind_txt(CN_NOFLAG), "noflag"));
+    CHECK(!strcmp(cn_kind_txt(CN_NONE), "none") && !strcmp(cn_kind_txt(99), "none"));
+    // the s291 lab chest: its flag's name from the actor + HashId, and its hash = the 1.9.0 gamedata HashValue (-1444921466)
+    char f[128];
+    CHECK(lt_flag_name(f, sizeof f, LT_FLAG_MAPS[0], "TBox_Field_Wood", 0x3cc4c056u) > 0 && !strcmp(f, "MainField_TBox_Field_Wood_1019527254"));
+    CHECK(lt_crc32(f) == (uint32_t)-1444921466);
+    CHECK(lt_flag_name(f, sizeof f, LT_FLAG_MAPS[0], "TBox_Field_Stone", 1122331722u) > 0 && !strcmp(f, "MainField_TBox_Field_Stone_1122331722"));
 }
 
 // ---- the wire ----
@@ -545,21 +647,44 @@ static void test_two_games(void) {
     CHECK(lt_has_src_below(B_, 0x5555, 2, 3100) && !lt_has_src_below(A_, 0x5555, 1, 3100));
 }
 
+// (s306 loot, s305 mpbugs305 diff 2) netlootst0's cap: LT_ST0_MAX deletes per HashId, then no; per HashId; a ring; cleared = anew
+static void test_st0_cap(void) {
+    static LtSt0Q q;
+    memset(&q, 0, sizeof q);
+    CHECK(LT_ST0_MAX == 2);
+    CHECK(lt_st0_may(&q, 0x99e85a9du) && lt_st0_may(&q, 0x99e85a9du));  // (2 allowed)
+    CHECK(!lt_st0_may(&q, 0x99e85a9du) && !lt_st0_may(&q, 0x99e85a9du));  // (then refused, and it stays refused)
+    CHECK(lt_st0_may(&q, 0x8e934edeu) && lt_st0_may(&q, 0x8e934edeu) && !lt_st0_may(&q, 0x8e934edeu));  // (another HashId: its own 2)
+    CHECK(!lt_st0_may(&q, 0) && !lt_st0_may(&q, 0));  // (no HashId: never deleted on this path, never takes a slot)
+    CHECK(q.n == 2);
+    memset(&q, 0, sizeof q);  // (= net_loot_reset)
+    CHECK(lt_st0_may(&q, 0x99e85a9du) && lt_st0_may(&q, 0x99e85a9du) && !lt_st0_may(&q, 0x99e85a9du));
+    // the ring: LT_ST0Q other HashIds push the oldest one out (it may be deleted again), the count never overflows
+    for (uint32_t i = 0; i < 5 * LT_ST0Q; i++) CHECK(lt_st0_may(&q, 0x1000u + i));
+    CHECK(q.n >= LT_ST0Q && q.n < 3 * LT_ST0Q);
+    CHECK(lt_st0_may(&q, 0x99e85a9du));
+    CHECK(lt_st0_may(&q, 0x1000u + 5 * LT_ST0Q - 1) && !lt_st0_may(&q, 0x1000u + 5 * LT_ST0Q - 1));  // (a recent one: still counted)
+}
+
 int main(void) {
     test_names();
     test_gids();
     test_list();
     test_kind();
+    test_kind_kw();  // (s309 kwloot)
+    test_catch();  // (s292 udpfollow)
     test_deaths();
     test_seen();
     test_ring_pick();
     test_map_hush();
     test_mtx();
     test_gdt();
+    test_chestnear();  // (s309 chest)
     test_wire();
     test_malformed();
     test_state();
     test_two_games();
+    test_st0_cap();  // (s306 loot)
     printf("netloot_test: %d/%d passed\n", runs - fails, runs);
     return fails ? 1 : 0;
 }

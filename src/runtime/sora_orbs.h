@@ -157,6 +157,7 @@ static bool orb_kill(const SlCredit *c) {
     if (ORB.hp_drop && orb_rnd() * 100.0f < (float)HP_PCT[tier]) n_hp = HP_N[tier];
     if (orb_rnd() * 100.0f < (float)MP_PCT[tier]) n_mp = MP_N[tier];
     if (ORB.munny_mode) n_mu = MUN_N[tier];
+    pab_jackpot(&n_hp, &n_mp, &n_dr, &n_mu);  // (s293 abil2 Jackpot: counts x1.5 rounded up; jackpot 0 = unchanged)
     for (int i = 0; i < n_hp; i++) orb_spawn(ORB_HP, HP_BIG[tier], 0, at);
     for (int i = 0; i < n_mp; i++) orb_spawn(ORB_MP, MP_BIG[tier], 0, at);
     for (int i = 0; i < n_dr; i++) orb_spawn(ORB_DRIVE, DRV_BIG[tier], 0, at);
@@ -229,7 +230,7 @@ static void orb_tick(uint64_t present, const float p[3], bool block) {
     if (block && !ORB.was_block) orb_clear();  // dead / loading: the old world's orbs are gone (a load must not leave pickable orbs; no pay: no duplicates)
     ORB.was_block = block;
     if (block || MK.active) return;  // Sora knocked out (Mickey's rescue): the orbs wait, no age, no magnet
-    float sc = 0.01f * g_k * (float)ORB.scale / 100.0f, mag = (float)ORB.mag / 10.0f;
+    float sc = 0.01f * g_k * (float)ORB.scale / 100.0f, mag = (float)ORB.mag / 10.0f + pab_draw_m();  // (s293 abil2 Draw: + 0 with drawab 0)
     float tgt[3] = {p[0], p[1] + 0.8f, p[2]};
     int fxn = 0;
     for (int i = 0; i < ORB_MAX; i++) {

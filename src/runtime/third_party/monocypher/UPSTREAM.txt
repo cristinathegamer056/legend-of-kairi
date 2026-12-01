@@ -1,0 +1,20 @@
+Monocypher 4.0.3 (vendored s292, b292-crypt): used ONLY by runtime/sora_noise.h (the GitHub UDP room's Noise handshake +
+ChaCha20-Poly1305 frames). Not used by the Melty path; compiled out with -DSORA_NO_UDPNET.
+
+Upstream:   https://monocypher.org/download/monocypher-4.0.3.tar.gz
+            (author Loup Vaillant; source https://github.com/LoupVaillant/Monocypher, tag 4.0.3)
+Tarball sha256  8cc9bc341a66249016db9bd70e9142d8d0aef9945973744b1ac05dbc55d8ee66
+Tarball sha512  40904ada5c7ee4f7741733e38b69a30a4b0561cbffba5ffe7c2dce16136d540251ec0d9056ff606510d3b5b708fb8a40db7e0870d4a0b2dc17ba2bfb880f8965
+                (= the published monocypher-4.0.3.tar.gz.sha512)
+
+Files taken unchanged from the tarball (src/monocypher.c, src/monocypher.h, LICENCE.md -> LICENSE):
+  monocypher.c  sha256 57eb914fc88136119bd41655cccb8c250048bf54d470540625186f8ab16f64be
+  monocypher.h  sha256 c494da712122da7ff679fdcf318a5317e84972b6c950fe9d896212947797facd
+  LICENSE       sha256 5f8360e4c06ddcc584bdb4b210c6af824c4bb301e6a9a521869b6d90795ca4b3
+The git tag's raw files differ from the tarball's only in line 1 ("version __git__" vs "version 4.0.3").
+
+Licence: BSD-2-Clause OR CC0-1.0 (dual; see LICENSE).
+Checked: Monocypher's own test suite (tests/test.c + tests/vectors.h of the same tarball) built against these two files:
+"All tests OK!" (clang -O1, also with -fsanitize=undefined -fsanitize-trap=all).
+Not built on its own: runtime/sora_noise.h #includes monocypher.c into the one translation unit (hidden visibility on
+non-Windows; the Windows DLL exports only its dllexport functions).

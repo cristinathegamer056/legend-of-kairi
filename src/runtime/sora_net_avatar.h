@@ -76,7 +76,8 @@ static bool av_init(void) {
     AV.ghost = (void (*)(int, float))(void *)GetProcAddress(exe, "sora_draw_actor_ghost");
     AV.weapon = (void (*)(int, bool))(void *)GetProcAddress(exe, "sora_draw_actor_weapon");
     AV.blade = (void (*)(int, int, int))(void *)GetProcAddress(exe, "sora_draw_actor_blade");
-    AV.sfx_at = (int (*)(int, float, const float *))(void *)GetProcAddress(exe, "sora_sfx_play_at");
+    AV.sfx_at = (int (*)(int, float, const float *))(void *)GetProcAddress(exe, "sora_sfx_play_at_net");  // (s293 mpsec5: never a loop)
+    if (!AV.sfx_at) AV.sfx_at = (int (*)(int, float, const float *))(void *)GetProcAddress(exe, "sora_sfx_play_at");  // (an older exe)
     AV.slot_pose = (bool (*)(int, int, float, float *))(void *)GetProcAddress(exe, "sora_draw_actor_slot_pose");
     AV.world = (void (*)(int, const float *, const float *, float, float))(void *)GetProcAddress(exe, "sora_draw_actor_world");
     AV.ok = AV.load && AV.pose && AV.off && AV.ghost && AV.weapon && AV.blade && AV.sfx_at;
@@ -554,12 +555,13 @@ static void av_slot_tick(int k, uint64_t now) {
             NET.st.anc_guess += ab != &rb[e.ev.anchor - 1];
         }
         if (e.ev.kind == 0) {
+            NetRemoteFx *r = &sl->rfx[e.ev.seq];  // (Task 8: its later places / kill move our copy)
+            net_rfx_free(r);  // (s298, review 3 S3: two queued events of one seq = the first copy is killed, not orphaned past the cap / his leave)
             net_rfx_room();  // (mp2: his copies hold at most NET_RFX_MAX fx slots; mp4: in total over all peers)
             int h = sora_fx_spawn(e.ev.id, pos, eyaw, e.ev.scale);  // (fx_spawn_g: the slot generation bump, not sent)
-            NetRemoteFx *r = &sl->rfx[e.ev.seq];  // (Task 8: its later places / kill move our copy)
             if (h >= 0 && h < 32 && !r->kill) r->h1 = h + 1, r->gen = g_fx_gen[h];
             else if (h >= 0 && h < 32) sora_fx_kill(h);  // (killed before it showed here)
-        } else AV.sfx_at(e.ev.id, e.ev.scale, pos);
+        } else if (e.ev.kind == 1) AV.sfx_at(e.ev.id, e.ev.scale, pos);  // (neon #14 Part 1)
         NET.st.ev_played++, sl->st.ev_played++;
     }
     sl->ninq = kept;

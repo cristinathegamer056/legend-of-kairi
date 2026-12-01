@@ -266,7 +266,7 @@ static bool np_bind(void) {
 
 // a Melty room with another player in it (his slot used, his peer live)
 static bool np_room(void) {
-    if (!NET.on || !NET.melty || !sora_melty_connected()) return false;
+    if (!NET.on || !net_room_up()) return false;  // (s292: a Melty room, or a UDP room: sora_net_udp.h)
     for (int k = 0; k < NET_MAX_PEERS; k++)
         if (NET.slot[k].used && NET.slot[k].p.st == PEER_LIVE) return true;
     return false;

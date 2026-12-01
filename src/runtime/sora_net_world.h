@@ -1390,7 +1390,7 @@ static bool nwd_korok_play(const char *flag, uint64_t actor, bool fly) {
 
 // ---- the wire out (the room's reliable events; Melty only) ----
 static bool nwd_anyone(void) {
-    if (g_net_loop || !NET.on || !NET.melty || !sora_melty_connected()) return false;
+    if (g_net_loop || !NET.on || !net_room_up()) return false;  // (s292: a Melty room, or a UDP room: sora_net_udp.h)
     for (int k = 0; k < NET_MAX_PEERS; k++)
         if (NET.slot[k].used && NET.slot[k].p.st == PEER_LIVE) return true;
     return false;
@@ -1642,8 +1642,8 @@ static void net_world_tick(const float *link_pos, uint64_t now) {
     nwd_bind();
     if (!NWD.said) NWD.said = true, LOG("[networld] networld 1: %s\n", nwd_sites_txt());
     if (!NWD.sites) return;
-    if (!NET.melty) {
-        if (!NWD.said_udp) NWD.said_udp = true, LOG("[networld] networld: Melty rooms only (this net session is not one): nothing shared\n");
+    if (!net_room_path()) {  // (s292: a UDP room counts)
+        if (!NWD.said_udp) NWD.said_udp = true, LOG("[networld] networld: rooms only (a Melty room, or a UDP room with a room key; this net session is not one): nothing shared\n");
         return;
     }
     nwd_list_start();
@@ -1654,7 +1654,7 @@ static void net_world_tick(const float *link_pos, uint64_t now) {
         if (j == 3 && !said_fail) said_fail = true, LOG("[networld] no flag list (%s, from %s): networld does nothing\n", NWD.job_why, NWD.job_path);
         if (!NWD.ready) return;
     }
-    bool room = NET.melty && sora_melty_connected();
+    bool room = net_room_up();  // (s292: Melty's connected room, or a UDP room)
     if (room && !NWD.in_room) {
         NWD.room++, NWD.said_fail = false;
         if (g_net_world_log) LOG("[networld] a room join (%u): the save is copied before its first union\n", NWD.room);
@@ -1669,7 +1669,9 @@ static void net_world_tick(const float *link_pos, uint64_t now) {
     }
     bool share = nwd_anyone();
     if (share && NWD.C.passed && NWD.join_due) NWD.join_due = false, nwd_send_state(true, true), nwd_send_pages();
-    if (share && NWD.C.passed && NWD.answer_due) NWD.answer_due = false, nwd_send_state(true, false), nwd_send_pages();  // (no ask: no ping-pong)
+    static uint64_t answered_at;  // (s293 mpsec5 LOW: a friend asking every packet got every page every tick: one answer a second, the ask waits)
+    if (share && NWD.C.passed && NWD.answer_due && (!answered_at || now >= answered_at + 1000 || now < answered_at))
+        NWD.answer_due = false, answered_at = now ? now : 1, nwd_send_state(true, false), nwd_send_pages();  // (no ask: no ping-pong)
     nwd_gate_tick(now);
     if (NWD.moons_fn && now >= NWD.next_moon) {  // (a Blood Moon here: the room clock's count)
         NWD.next_moon = now + 2000;

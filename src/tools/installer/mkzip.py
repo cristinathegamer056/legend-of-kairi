@@ -6,6 +6,10 @@
       --track github|melty      (s223, required) github = the public GitHub release: single player (SAVAGEWIND_SORA_SOLO=1 in
                                 bin/kairi_env.txt), the DLL built with NO_MELTY=1, and meltycheck refuses anything of Melty's;
                                 melty = the Melty package's zip (as before)
+      [--multiplayer]           (s293 twopkg, github only) the MULTIPLAYER download (pkgkind.py): manifest.json "multiplayer": true,
+                                the DLL must carry the UDP room (udpnet_markers kind udp), the zip is Legend-of-Kairi-<v>-multiplayer.zip.
+                                Without it (github): the SINGLE-PLAYER download, the DLL must be a NO_UDPNET=1 one (kind none:
+                                no WS2_32 import, no room strings); manifest.json has no "multiplayer" key (as 0.2.x)
 
 Release folder (= what the friend unpacks; the installer's --root defaults to this folder):
   Install Legend of Kairi.cmd     starts the installer with the kit's own python
@@ -34,6 +38,9 @@ import gameside    # noqa: E402  (s254: its SW_WANT must be swsetup's)
 import swsetup     # noqa: E402  (s254: the Savage Wind version + game code ids this release is for)
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sorabuild"))
 import sb          # noqa: E402  (s291: sb.kit_stale, the same kit source check a player's build makes at cs_build)
+import optin       # noqa: E402  (s292 melty26: --optin, an opt-in sorabuild step ON in this package only)
+import pkgkind     # noqa: E402  (s293 twopkg: the single-player / multiplayer download names + manifest key)
+import udpnet_markers  # noqa: E402  (s293 twopkg: the DLL of each download: no UDP net / the UDP room)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -102,8 +109,11 @@ COLOUR_LUTS = ["Dormant.cube", "Ember.cube", "Savage_Wind.cube", "README.md"]   
 STOCK_LICENSES = ["NotoSansThai-OFL.txt", "NotoSansHebrew-OFL.txt", "FidelityFX-LICENSE.txt", "AMD-FidelityFX-DLL-LICENSE.txt"]
 # (s212, review R1) bin/kairi_env.txt (runtime/kairi_env.h, read first in main): a plain start of bin/savagewind.exe is the mod with
 # Savage Wind's updater off (post_update.c update_off_for_mod). The real environment wins, so the launchers can still say otherwise.
+# (s293 polish1, GLITCHES line 152 TODO) + the vertex-copy feature off, as every launcher sets it (gameside.py, kairi.sh, Melty's
+# play.py: s219 / s227, 14 fps less after a death / load): a plain start of bin/savagewind.exe had it on (exec.c vdyn_on: unset = 1).
 KAIRI_ENV = ("# Legend of Kairi: read by savagewind.exe at start (runtime/kairi_env.h). Unset variables only; the environment wins.\n"
-             "SAVAGEWIND_SORA=1\n")
+             "SAVAGEWIND_SORA=1\n"
+             "SAVAGEWIND_VK_VDYN=0\n")
 # (s223) the GitHub release plays on your own: a plain start of bin/savagewind.exe never turns the mod's co-op on either
 KAIRI_ENV_GITHUB = KAIRI_ENV + "SAVAGEWIND_SORA_SOLO=1\n"
 # (s212, review R1) Savage Wind's updater files: with sw-manifest.txt beside the exe the stock update check, the Configuration detour
@@ -121,6 +131,12 @@ SKIP_TOOLS = {"tools/installer/mkzip.py", "tools/sorabuild/config.thispc.json", 
               "tools/installer/test_meltycheck.py", "tools/installer/build_github_dll.sh", "tools/sorabuild/kit/rebuild_tools.py",   # (s223)
               "tools/installer/test_amdclean.py",   # (s241)
               "tools/installer/test_kitdrop.py",    # (s291) host test of kitdrop.py
+              "tools/installer/README_MULTIPLAYER_SECTION.md",   # (s292) text for the public README, not a release file
+              "tools/installer/test_friends.py",    # (s292) host test of the Invite friends box
+              "tools/installer/udpnet_markers.py", "tools/installer/test_twopkg.py",   # (s293 twopkg) dev checks + their host test
+              "tools/sorabuild/test_optin.py",      # (s292 melty26) host test of optin.py (mkzip --optin)
+              "tools/sorabuild/test_ours_pins.py", "tools/sorabuild/ours_pins.json",   # (s310 campfix) ours/ -> manifest drift guard
+              "tools/sorabuild/nethorse/horse_install.py",   # (neon s304-15) dev/lab hand-installer; steps/nethorse.py calls horse_bake.py directly
               "tools/sorabuild/test_pesig.py",   # (s201) host test of pesig.py (reads the dev kit + Melty's signed copy)
               "tools/sorabuild/logo/dev/gen_layers.py", "tools/sorabuild/logo/dev/README.md",
               "tools/sorabuild/ragmap/dev/dump_old.c", "tools/sorabuild/ragmap/dev/dump_new.c", "tools/sorabuild/ragmap/dev/proof.sh",
@@ -234,6 +250,42 @@ def version_mismatch(exe, stock_dir):
     return bad
 
 
+def kind_mismatch(track, multi, dll, version, zip_path=None, kind=None):
+    """(s293 twopkg) -> the reasons this DLL / zip name do not fit the download ([] = fine). github single player = the DLL of
+    make NO_MELTY=1 NO_UDPNET=1 (build_github_dll.sh ... solo: build-solo/), no WS2_32 import and no UDP room strings;
+    github multiplayer (--multiplayer) = build-nomelty/ (the UDP room). The zip name is the one Update.bat looks for
+    (pkgkind.win_asset). Melty's track: not checked (its DLL has Melty's rooms). kind: tests (udpnet_markers.kind)"""
+    if track != "github":
+        return []
+    bad = []
+    want = "udp" if multi else "none"
+    got = (kind or udpnet_markers.kind)(dll)
+    if got != want:
+        bad.append("%s is %s, but this is the %s download (%s). Single player = the DLL of make NO_MELTY=1 NO_UDPNET=1 "
+                   "(build_github_dll.sh ... solo: build-solo/), multiplayer = build-nomelty/ with --multiplayer" % (
+                       dll, "a multiplayer DLL" if got == "udp" else "a DLL without UDP net" if got == "none" else got,
+                       pkgkind.label(multi), "--multiplayer" if multi else "no --multiplayer"))
+    if zip_path and os.path.basename(zip_path) != pkgkind.win_asset(version, multi):
+        bad.append("--zip %s: the %s download of %s is named %s (Update.bat looks for that name)" % (
+            os.path.basename(zip_path), pkgkind.label(multi), version, pkgkind.win_asset(version, multi)))
+    return bad
+
+
+MELTY_OPTIN = ("nethorse",)  # (s307 q9) the opt-in steps every Melty zip turns ON (its DLL has Melty's co-op rooms + nethorse ON)
+
+
+def track_optin(track, opts, no_optin=False):
+    """(s307 q9) -> the opt-in keys this package stages. The Melty track adds MELTY_OPTIN (Melty 0.2.6 must-fix: nethorse is ON
+    in the DLL but a plain `mkzip --track melty` built no horse data on the player's PC); --no-optin = none at all (an old
+    single-player Melty layout). GitHub: only the --optin keys given, as before (its single-player zip stays byte-identical)."""
+    if no_optin:
+        if opts:
+            raise SystemExit("mkzip: --no-optin and --optin %s together" % ",".join(opts))
+        return []
+    keys = list(opts) + (list(MELTY_OPTIN) if track == "melty" else [])
+    return list(dict.fromkeys(keys))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kit", required=True)
@@ -250,7 +302,19 @@ def main():
     ap.add_argument("--allow-dirty", action="store_true", help="ship tools/ with uncommitted edits (the release is then not reproducible)")
     ap.add_argument("--track", required=True, choices=("github", "melty"),
                     help="(s223) github = the public single-player release (meltycheck must pass); melty = the Melty package's zip")
+    ap.add_argument("--optin", action="append", default=[], choices=sorted(optin.OPTIN),
+                    help="(s292 melty26) an opt-in sorabuild step ON in THIS package only: the staged tools/sorabuild's targets.txt "
+                         "+ manifest.thispc.json take its files (tools/sorabuild/optin.py stage), manifest.json says data.optin; "
+                         "the repo's own files stay as they are. --track melty turns nethorse ON by itself (s307 q9)")
+    ap.add_argument("--no-optin", action="store_true",
+                    help="(s307 q9) no opt-in step at all, not even the Melty track's default nethorse")
+    ap.add_argument("--multiplayer", action="store_true",
+                    help="(s293 twopkg, github only) the multiplayer download: the UDP room DLL, manifest.json multiplayer: true, "
+                         "the zip name %s" % pkgkind.win_asset("<v>", True))
     a = ap.parse_args()
+    a.optin = track_optin(a.track, a.optin, a.no_optin)   # (s307 q9) melty: + nethorse unless --no-optin
+    if a.multiplayer and a.track != "github":
+        raise SystemExit("mkzip: --multiplayer is for --track github only")
     # (s178 S7) the shipped tools/ are the working-tree content of tracked files: refuse uncommitted edits, record the commit
     dirty = subprocess.run(["git", "-C", REPO, "status", "--porcelain", "--", "tools/sorabuild", "tools/installer"],
                            capture_output=True, text=True, check=True).stdout.strip()
@@ -274,6 +338,9 @@ def main():
     if miss:
         raise SystemExit("mkzip: %s does not fit %s, nothing was packed: the exe does not export %s%s" % (
             a.dll, a.exe, ", ".join(miss[:8]), " (+%d more)" % (len(miss) - 8) if len(miss) > 8 else ""))
+    kind = kind_mismatch(a.track, a.multiplayer, a.dll, a.version, a.zip)   # (s293 twopkg) before anything is written
+    if kind:
+        raise SystemExit("mkzip: nothing was packed:\n  " + "\n  ".join(kind))
     os.makedirs(out, exist_ok=True)
 
     # launcher + kit + tools + licenses
@@ -289,6 +356,9 @@ def main():
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(os.path.join(REPO, rel), dst)
         n_tools += 1
+    if a.optin:  # (s292 melty26) the staged copy only (the targets + manifest the player's build and verify read)
+        was, now = optin.stage(a.optin, os.path.join(out, "tools", "sorabuild"), os.path.join(REPO, "tools", "sorabuild"))
+        print("mkzip: opt-in %s ON in this package: data build id %s -> %s" % (",".join(a.optin), was, now))
     lic = os.path.join(a.kit, "LICENSES")
     if not os.path.isdir(lic):
         raise SystemExit("mkzip: %s has no LICENSES/ (make the kit with the current mkkit)" % a.kit)
@@ -357,15 +427,21 @@ def main():
             binfiles[os.path.relpath(p, bd).replace(os.sep, "/")] = {"size": os.path.getsize(p), "sha256": sha256(p)}
     binfiles = dict(sorted(binfiles.items()))
 
-    dm = json.load(open(os.path.join(REPO, "tools", "sorabuild", "manifest.thispc.json"), encoding="utf-8"))
+    # (s292 melty26) the STAGED manifest (= the repo's bytes unless --optin staged one)
+    dmp = os.path.join(out, "tools", "sorabuild", "manifest.thispc.json")
+    dm = json.load(open(dmp, encoding="utf-8"))
     man = {"release": NAME, "version": a.version, "track": a.track, "made": time.strftime("%Y-%m-%d %H:%M:%S"),
            "source_commit": a.src_commit, "tools_commit": tools_commit, "tools_dirty": bool(dirty), "net_version_note": "players need the very same release (exe + DLL)",
            "data": {"build_id": dm["build_id"], "files": len(dm["files"]),
                     "manifest": "tools/sorabuild/manifest.thispc.json",
-                    "manifest_sha256": sha256(os.path.join(REPO, "tools", "sorabuild", "manifest.thispc.json"))},
+                    "manifest_sha256": sha256(dmp)},
            "bin": binfiles, "bin_runtime_dlls_shipped": shipped, "bin_imports_needing_runtime_dlls": imp,
            # (s183) what an Update copies over an older install (installer update.py); written last, so it lists itself too
            "top": sorted(os.listdir(out)) + ["manifest.json"]}
+    if a.optin:  # (s292 melty26) melty-setup/build.py sets these config keys true (no key without --optin: the old layout)
+        man["data"]["optin"] = list(dict.fromkeys(a.optin))
+    if a.multiplayer:   # (s293 twopkg) no key = single player (0.2.x and the single-player download: pkgkind.is_multi)
+        man["multiplayer"] = True
     with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(man, f, indent=1)
 
@@ -403,7 +479,7 @@ def main():
     print("mkzip: %s  %d files, %.1f MB  (tools %d files, bin %d files)" % (out, nfiles, size / 1e6, n_tools, len(binfiles)))
     if a.zip:
         zp = os.path.abspath(a.zip)
-        top = "%s %s" % (NAME, a.version)
+        top = pkgkind.zip_top(a.version, a.multiplayer)   # (s293 twopkg: = "%s %s" % (NAME, version) for single player, as before)
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             for d, dirs, fs in os.walk(out):
                 dirs.sort()

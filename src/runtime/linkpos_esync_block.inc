@@ -101,12 +101,16 @@ static void esx_rootai_hook(Cpu *c) {  // RootAi::calc(RootAi*): per enemy per f
         actor = *(const uint64_t *)(uintptr_t)(ai + 8);
         if (esx_hook_has(&g_esx_hook, actor)) {
             g_esx_st.brain_skip++;
+            // (s300 puppet kill) the game DID calc this puppet's AI (we skip it): a note, so farkill treats it as calc'd here (the normal
+            // force; its brain runs again once the life is 0), never as "not calc'd" (the die). Only with the puppet kill on.
+            if (g_fk_on && g_fk_pupf && g_fk.n) fk_note_ai(&g_fk, actor, g_vel_frame_id);
             // s181 R2: the DLL runs the copy's attack action here, in the game's own AI phase (from the net tick its calc_ took 70-100 ms)
             SwTapPuppetAiFn tap = (SwTapPuppetAiFn)sw_tap_get(SW_TAP_PUPPET_AI);
             if (tap) g_esx_st.brain_tap++, tap(c, actor, ai);
             return;
         }
     }
+    if (g_fk_on && (g_fk.n || g_fk.nd) && in_guest(ai) && readable(ai + 8, 8) == 8) fk_note_ai(&g_fk, *(const uint64_t *)(uintptr_t)(ai + 8), g_vel_frame_id);  // (s293 farkill: note only)
     g_esx_rootai(c);
 }
 
@@ -167,6 +171,20 @@ void linkpos_esync_brain(uint32_t hid, int on) {
 
 // ---- owner: reading the body ----
 // ASList slot -> the running AS. 1 = running (name, bank, obj, fin set), 0 = list ok but nothing runs, -1 = no / invalid list
+// (s293 mpsec5 LOW) the bank count of AS slot <slot> of <actor> (as esx_as_read walks it), -1 = not readable
+static int esx_as_nbanks(uint64_t actor, int slot) {
+    uint64_t asl, none = 0, slots;
+    if (!esx_rd64(actor + ES_ASLIST, &asl) || !asl || !in_guest(asl)) return -1;
+    if (SS->aslist_none_got && esx_rd64(SS->aslist_none_got, &none) && asl == none) return -1;
+    if (readable(asl, 0xd0) < 0xd0) return -1;
+    int32_t ns = *(const int32_t *)(uintptr_t)(asl + 0xb8);
+    slots = *(const uint64_t *)(uintptr_t)(asl + 0xc0);
+    if (slot < 0 || slot >= ns || ns > 16 || !in_guest(slots)) return -1;
+    uint64_t sp = slots + (uint64_t)slot * 0x50;
+    if (readable(sp, 0x30) < 0x30) return -1;
+    int32_t nb = *(const int32_t *)(uintptr_t)(sp + 0x20);
+    return nb > 0 && nb <= 16 ? nb : -1;
+}
 static int esx_as_read(uint64_t actor, int slot, uint8_t *bank, uint64_t *obj, int *fin, char *name) {
     *bank = 0, *obj = 0, *fin = 0, name[0] = 0;
     uint64_t asl, none = 0, slots;
@@ -689,6 +707,10 @@ void linkpos_esync_puppet(uint32_t hid, const LinkposEsState *t, int snap) {
         }
         uint64_t none = 0;
         if (!esx_rd64(a + ES_ASLIST, &asl) || !in_guest(asl) || (SS->aslist_none_got && esx_rd64(SS->aslist_none_got, &none) && asl == none)) { g_esx_st.p_bad++; continue; }
+        {  // (s293 mpsec5 LOW) the wire's bank (x3 of as_start) must be one of OUR actor's banks of that slot
+            int nbk = esx_as_nbanks(a, s);
+            if (nbk <= 0 || t->anim_bank[s] >= nbk) { g_esx_st.p_bad++; continue; }
+        }
         Cpu sv = *c;
         uint64_t sp2 = esx_scratch(c, ssvt, name);
         float blend = g_esx_blend, phase = -1.0f;
@@ -783,16 +805,22 @@ void linkpos_esync_sensor(uint32_t hid, int on, uint32_t name, const uint32_t pa
     node = esx_pup_node_get(p, name);
     ReleaseSRWLockExclusive(&g_esx_lock);
     if (!known) { g_esx_st.s_unknown++; return; }
-    // S168 SF-2: the puppet runs the same AI program, so its own node of that name holds the real params; the wire's 4 values are only the fallback
+    // S168 SF-2: the puppet runs the same AI program, so its own node of that name holds the real params.
+    // (s293 mpsec6, review 2 N3) the wire's 4 values are NEVER used: they went raw into the game's AttackInfo record (+0x18 / +0x1c
+    // / +0x24 / +0x28: AtType, AtAttr, damage, AtPower per the review's Ghidra pass, GUESS), so a friend could send damage
+    // 0x7fffffff (a one-hit kill) or a wild AtType / AtAttr (the game may index a table with it: NOT proven, NOT bounded). No own
+    // node of that name on this puppet = no sensor ON (counted s_wire: "refused, no own node"). Every esync diag line in the lab
+    // logs searched (sb/, 11514 lines) says "params own 0 wire 0": no puppet sensor ON was recorded there at all.
     uint32_t lp[4];
-    const uint32_t *use = params;
+    const uint32_t *use = NULL;
+    (void)params;
     uint64_t np2;
     char nn[ESX_NAME_LEN];
     if (node && in_guest(node) && readable(node, 0x98) >= 0x98 && *(const uint64_t *)(uintptr_t)node == SS->atk_vptr &&
         *(const uint64_t *)(uintptr_t)(node + ACTION_ACTOR) == a && esx_rd64(node + ES_ATK_NAME, &np2) && esx_cstr(np2, nn, ESX_NAME_LEN) &&
         esx_hash(nn) == name && esx_atk_params(node, lp))
         use = lp, g_esx_st.s_local++;
-    else g_esx_st.s_wire++;
+    if (!use) { g_esx_st.s_wire++; ESX_LOG("[linkpos] esync puppet sensor ON hid=%08x %s refused: no own node of that name (the wire's values are not used)\n", hid, buf); return; }
     uint64_t rec = 0;
     {  // the AttackInfo record: atk_rec(actor)
         Cpu save = *c;
@@ -815,7 +843,7 @@ void linkpos_esync_sensor(uint32_t hid, int on, uint32_t name, const uint32_t pa
     esx_pup_sens_add(p, name);
     ReleaseSRWLockExclusive(&g_esx_lock);
     g_esx_st.s_on++;
-    ESX_LOG("[linkpos] esync puppet sensor ON hid=%08x %s p=%d %d %d %d (%s)\n", hid, buf, (int)use[0], (int)use[1], (int)use[2], (int)use[3], use == lp ? "own node" : "wire");
+    ESX_LOG("[linkpos] esync puppet sensor ON hid=%08x %s p=%d %d %d %d (own node)\n", hid, buf, (int)use[0], (int)use[1], (int)use[2], (int)use[3]);
 }
 
 // ---- upkeep (linkpos_frame, inside the guest window, game thread) ----

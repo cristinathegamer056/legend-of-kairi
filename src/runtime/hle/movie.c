@@ -479,10 +479,39 @@ static void buf_put(uint8_t *m, uint32_t size) {
     pthread_mutex_unlock(&g_pool_lock);
 }
 
+// (s292 udpfollow, start-time switch SAVAGEWIND_MOVIE_LOCKFIX=1; unset / 0 = exactly the old pthread_mutex_lock calls)
+// A deadlock seen in a CPU-starved two-copy lab (sb/s292/udplab/pc_e1_hung.log, the Blood Moon movie Demo165_4): the decoder
+// thread, in dec_send_input -> dec_signal, holds d->lock while its guest_call (nn::os::SignalEvent) reaches an indirect call
+// where rt_dispatch -> kernel_preempt hands its emulated core to a better thread and waits to get it back (kernel.c
+// core_acquire). The thread that took the core (the game's player thread) calls AcquireInputBufferIndex ->
+// dec_acquire_input -> pthread_mutex_lock(&d->lock): it blocks on the host mutex WITH the core held, so the decoder thread
+// never gets its core back and never unlocks. (Frida stacks: dec_acquire_input+0xc0 in a libwinpthread wait; the other
+// thread guest_call <- rt_dispatch <- dec_send_input ... kernel_preempt <- cond_wait.) dec_stop's ClearEvent calls under the
+// lock are the same pattern. With the switch, a thread that finds d->lock taken gives its core up while it waits (as the
+// pacing wait in dec_acquire_output already does: kernel_host_work_begin / end), so the holder can always run on.
+static int movie_lockfix(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SAVAGEWIND_MOVIE_LOCKFIX");
+        on = !e || atoi(e) != 0;  // (s294: default ON after the u2lab PASS; =0 = the old locks)
+        if (on) LOG("[movie] lock fix on (SAVAGEWIND_MOVIE_LOCKFIX): a decoder lock wait gives the emulated core up\n");
+    }
+    return on;
+}
+static uint64_t g_movie_lock_waits;  // (lock fix: waits that gave the core up; in the stats line)
+static void dec_lock(Decoder *d) {
+    if (!movie_lockfix()) { pthread_mutex_lock(&d->lock); return; }
+    if (pthread_mutex_trylock(&d->lock) == 0) return;
+    __atomic_add_fetch(&g_movie_lock_waits, 1, __ATOMIC_RELAXED);
+    kernel_host_work_begin();
+    pthread_mutex_lock(&d->lock);
+    kernel_host_work_end();
+}
+
 // Signal one of the game's decoder events unless the decoder was stopped. Under the lock so a Stop on another
 // thread can't slip between the check and the signal.
 static void dec_signal(Cpu *c, Decoder *d, int i) {
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     if (!d->stopped) signal_guest_event(c, d->events[i]);
     pthread_mutex_unlock(&d->lock);
 }
@@ -563,7 +592,7 @@ bool movie_paced(void) {
 
 static void dec_start(Cpu *c) {
     Decoder *d = self_state(c);
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     d->stopped = false;
     if (d->video && !d->playing) {
         d->playing = true;
@@ -585,7 +614,7 @@ static void dec_stop(Cpu *c) {
     Decoder *d = self_state(c);
     static uint64_t clear_event;
     if (!clear_event) clear_event = guest_sym("_ZN2nn2os10ClearEventEPNS0_9EventTypeE");
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     if (d->playing) d->playing = false, __atomic_sub_fetch(&g_movie_playing, 1, __ATOMIC_RELAXED);
     if (!d->stopped) {
         d->stopped = true;
@@ -605,9 +634,14 @@ static uint64_t n_acq_in, n_send, n_acq_out, n_get_out, n_rel_out, n_frames;
 static void movie_stats(void) {
     static uint64_t last;
     uint64_t now = n_acq_in + n_send + n_acq_out + n_rel_out;
-    if (now / 200 != last / 200)
-        LOG("[movie] acq_in %llu send %llu frames %llu acq_out %llu get_out %llu rel_out %llu\n", n_acq_in, n_send,
-            n_frames, n_acq_out, n_get_out, n_rel_out);
+    if (now / 200 != last / 200) {
+        if (movie_lockfix())
+            LOG("[movie] acq_in %llu send %llu frames %llu acq_out %llu get_out %llu rel_out %llu lock waits %llu\n", n_acq_in, n_send,
+                n_frames, n_acq_out, n_get_out, n_rel_out, (unsigned long long)g_movie_lock_waits);
+        else
+            LOG("[movie] acq_in %llu send %llu frames %llu acq_out %llu get_out %llu rel_out %llu\n", n_acq_in, n_send,
+                n_frames, n_acq_out, n_get_out, n_rel_out);
+    }
     last = now;
 }
 
@@ -615,7 +649,7 @@ static void dec_acquire_input(Cpu *c) {
     Decoder *d = self_state(c);
     n_acq_in++;
     movie_stats();
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     if (d->stopped) { pthread_mutex_unlock(&d->lock); c->x[0] = 1; return; }
     int out_free = 0;
     for (int i = 0; i < NOUT; i++) if (!d->out_busy[i]) out_free++;
@@ -708,7 +742,7 @@ static void dec_send_input(Cpu *c) {
     int idx = (int)c->x[1], off = (int)c->x[2], size = (int)c->x[3];
     int64_t time = (int64_t)c->x[4];
     uint32_t flags = (uint32_t)c->x[5];
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     if (d->stopped) { pthread_mutex_unlock(&d->lock); c->x[0] = 1; return; }
     if (size > 0 && idx >= 0 && idx < NIN) {
         av_packet_unref(d->pkt);
@@ -745,7 +779,7 @@ static void dec_send_input(Cpu *c) {
 static void dec_acquire_output(Cpu *c) {
     Decoder *d = self_state(c);
     n_acq_out++;
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     if (d->stopped || !d->nready) { pthread_mutex_unlock(&d->lock); c->x[0] = 1; return; }
     OutReady r = d->ready[0];
     if (d->video && !(r.flags & MOVIE_EOS) && movie_paced()) {
@@ -762,7 +796,7 @@ static void dec_acquire_output(Cpu *c) {
             int64_t deadline = now + wait;
             pthread_mutex_unlock(&d->lock);
             kernel_host_work_begin();
-            pthread_mutex_lock(&d->lock);
+            dec_lock(d);
             while (!d->stopped && d->nready) {
                 int64_t rem = deadline - av_gettime_relative() * 1000;
                 if (rem <= 0) break;
@@ -775,7 +809,7 @@ static void dec_acquire_output(Cpu *c) {
             }
             pthread_mutex_unlock(&d->lock);
             kernel_host_work_end();
-            pthread_mutex_lock(&d->lock);
+            dec_lock(d);
             if (d->stopped || !d->nready) { pthread_mutex_unlock(&d->lock); c->x[0] = 1; return; }  // (stopped meanwhile)
             r = d->ready[0];
         } else if (now - due > 100000000) d->clock_ns = now, d->clock_us = r.time;
@@ -858,7 +892,7 @@ static void dec_release_output(Cpu *c) {
     n_rel_out++;
     dec_signal(c, d, 0);  // input may be accepted again
     int i = (int)c->x[1];
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     if (i >= 0 && i < NOUT) d->out_busy[i] = false;
     bool produced = !d->stopped && flush_pending(d);
     pthread_mutex_unlock(&d->lock);
@@ -870,7 +904,7 @@ static void dec_dtor(Cpu *c) {
     Decoder *d = self_state(c);
     if (!d) { c->x[0] = 0; return; }
     dec_stop(c);
-    pthread_mutex_lock(&d->lock);
+    dec_lock(d);
     if (d->ctx) avcodec_free_context(&d->ctx);
     for (int i = 0; i < NIN; i++) buf_put(d->in_mem[i], d->in_cap), d->in_mem[i] = NULL;
     for (int i = 0; i < NOUT; i++) buf_put(d->out_mem[i], d->out_cap), d->out_mem[i] = NULL;

@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include "sora_armfix.h"  // (s293 armor) one worn mark per armor slot: the KH2 armor pick + the menu-open repair
 
 typedef struct {
     const char *actor;  // BotW actor name, e.g. "Weapon_Sword_001"
@@ -171,21 +172,31 @@ static void armor_equip_ask(int type, uint64_t item, const char *actor) {  // it
     LOG("[armor] eqarmor: %s picked in the KH2 menu for pouch type %d\n", g_wpn_ask.actor, type);
 }
 typedef int (*WpnEquipFn)(uint64_t, const char *);
-static void wpn_equip_tick(bool now) {  // now = the menu's own try (paused); else wpn_tick: playing, not paused
-    static WpnEquipFn fn, fn_any;
-    static int (*fn_off)(int);
+static WpnEquipFn g_wpn_fn, g_wpn_fn_any;  // (exe exports linkpos_weapon_equip / linkpos_pouch_equip / linkpos_pouch_unequip)
+static int (*g_wpn_fn_off)(int);
+static void wpn_equip_bind_(void) {
     static int tried;
+    if (tried) return;
+    HMODULE exe = GetModuleHandleA(NULL);
+    tried = 1, g_wpn_fn = (WpnEquipFn)(void *)GetProcAddress(exe, "linkpos_weapon_equip");
+    g_wpn_fn_any = (WpnEquipFn)(void *)GetProcAddress(exe, "linkpos_pouch_equip");
+    g_wpn_fn_off = (int (*)(int))(void *)GetProcAddress(exe, "linkpos_pouch_unequip");
+    LOG("[wpn] exe exports: linkpos_weapon_equip %s, linkpos_pouch_equip %s, linkpos_pouch_unequip %s\n", g_wpn_fn ? "found" : "MISSING",
+        g_wpn_fn_any ? "found" : "MISSING (armor cannot be equipped: NEEDS EXE RELINK)", g_wpn_fn_off ? "found" : "MISSING");
+}
+// (s293 armor) the KH2 menu opened: a slot with several worn armor marks keeps one (sora_armfix.h; live key armfix)
+static void wpn_armor_repair(void) {
+    if (!g_armfix) return;
+    wpn_equip_bind_();
+    armfix_repair(g_wpn_fn_any);
+}
+static void wpn_equip_tick(bool now) {  // now = the menu's own try (paused); else wpn_tick: playing, not paused
     if ((!g_wpn_ask.item && !g_wpn_ask.off) || (!now && *(volatile uint32_t *)(uintptr_t)PAUSE_STATE)) return;
-    if (!tried) {
-        HMODULE exe = GetModuleHandleA(NULL);
-        tried = 1, fn = (WpnEquipFn)(void *)GetProcAddress(exe, "linkpos_weapon_equip");
-        fn_any = (WpnEquipFn)(void *)GetProcAddress(exe, "linkpos_pouch_equip");
-        fn_off = (int (*)(int))(void *)GetProcAddress(exe, "linkpos_pouch_unequip");
-        LOG("[wpn] exe exports: linkpos_weapon_equip %s, linkpos_pouch_equip %s, linkpos_pouch_unequip %s\n", fn ? "found" : "MISSING",
-            fn_any ? "found" : "MISSING (armor cannot be equipped: NEEDS EXE RELINK)", fn_off ? "found" : "MISSING");
-    }
-    WpnEquipFn f = g_wpn_ask.type == 0 && !fn_any ? fn : fn_any;
-    int r = g_wpn_ask.off ? (fn_off ? fn_off(g_wpn_ask.type) : -9) : f ? f(g_wpn_ask.item, g_wpn_ask.actor) : -9;
+    wpn_equip_bind_();
+    WpnEquipFn f = g_wpn_ask.type == 0 && !g_wpn_fn_any ? g_wpn_fn : g_wpn_fn_any;
+    int r = g_wpn_ask.off ? (g_wpn_fn_off ? g_wpn_fn_off(g_wpn_ask.type) : -9)
+          : g_wpn_ask.type >= 4 && g_wpn_ask.type <= 6 ? armfix_equip(g_wpn_ask.type, g_wpn_ask.item, g_wpn_ask.actor, f)  // (s293: the old marks off first)
+          : f ? f(g_wpn_ask.item, g_wpn_ask.actor) : -9;
     const char *tag = g_wpn_ask.type ? "[armor] eqarmor" : "[wpn] eqtabs";
     if (r == -1 && now) { LOG("%s: not now (paused menu): BotW applies it when the game runs again\n", tag); return; }
     if (r == -1 && ++g_wpn_ask.tries < 30) return;  // (not inside the exe's frame yet: try again)

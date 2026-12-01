@@ -22,7 +22,8 @@ int sora_sfx_id(const char *name);
 // one-shot gives way when all are busy.
 int sora_sfx_play(int id, float gain);
 int sora_sfx_play_pan(int id, float gain, float pan, bool loop);  // pan -1 left .. 0 centre .. 1 right; loop until stop
-int sora_sfx_play_at(int id, float gain, const float pos[3]);     // panned / attenuated from Link's position and the camera
+int sora_sfx_play_at(int id, float gain, const float pos[3]);
+int sora_sfx_play_at_net(int id, float gain, const float pos[3]);  // (s293 mpsec5) a friend's: never a looping sound, gain <= 4     // panned / attenuated from Link's position and the camera
 int sora_sfx_event(const char *name, float gain);                 // = sora_sfx_play(sora_sfx_id(name), gain)
 void sora_sfx_stop(int voice);                                    // stops a handle (a loop); harmless if it ended
 bool sora_sfx_playing(int voice);

@@ -42,6 +42,8 @@ typedef struct {
     bool held, world, running, hook_wx, hook_moon, play_ok, busy;
     int weather, forced, moons, plays, holds, releases, forces, open, climate, gate, gate_puts, busy_left, holds_busy;
     int inworld;  // (s198) 1 Link stands in the world, 0 the title screen / a load
+    bool leak;    // (s292) the game's own clock runs under our hold too (room s292b: test_warp's speed 0 did not stay)
+    int own_mid;  // (s292) times the game's OWN clock ran over 24:00 (its new day: its own Blood Moon could play)
     char log[16384];
 } Game;
 static Game G[NC];
@@ -167,7 +169,11 @@ static void frame1(int i, bool active) {
 static void run(double dt, int n, bool active) {
     g_now += dt;
     for (int i = 0; i < NC; i++) {
-        if (G[i].world && G[i].running && !G[i].held) G[i].hour = (float)clock_wrap24(G[i].hour + dt * CLOCK_RATE_NORMAL);
+        if (G[i].world && G[i].running && (!G[i].held || G[i].leak)) {
+            double nh = G[i].hour + dt * CLOCK_RATE_NORMAL;
+            if (nh >= 24.0) G[i].own_mid++;
+            G[i].hour = (float)clock_wrap24(nh);
+        }
         if (G[i].busy && --G[i].busy_left <= 0) G[i].busy = false, G[i].hour = 0;  // (played: the game's own midnight; the exe's held value is stale)
     }
     for (int i = 0; i < n; i++) frame1(i, active);
@@ -1003,6 +1009,80 @@ static void test_reload_key_off(void) {
 }
 #endif
 
+#ifndef CLOCK_TEST_OLD  // (s292: not in the older headers)
+// (s292 mclockmid) a guest whose game's clock runs under the hold (room s292b): mclockmid 0 = its own midnight happens (the s292b
+// bug, kept as it was); mclockmid 1 = the hold stops at 24 - CLOCK_MID_H and steps to the room's 0:0x: no midnight of its own
+static void test_midnight(void) {
+    for (int mid = 0; mid < 2; mid++) {
+        guest_setup(12, false, true);
+        G[0].leak = true, G[0].c.midskip = mid != 0;
+        st_raw(g_now, 23.7, CLOCK_RATE_NORMAL, -1, 4, 26);
+        run(16, 1, true);
+        CHECK(G[0].held && HNEAR(G[0].hour, 23.7, 0.01));
+        double worst_before = 0;
+        bool past = false;
+        for (int f = 0; f < 2500; f++) {  // (40 s: the room's clock goes 23.70 -> 0.37)
+            run(16, 1, true);
+            double t = clock_at(&G[0].c.val, g_now);
+            if (t < 12) past = true;
+            if (mid && !past && G[0].hour > worst_before) worst_before = G[0].hour;
+        }
+        CHECK(past && HNEAR(G[0].hour, clock_at(&G[0].c.val, g_now), CLOCK_STEP_H + 0.01));  // (after 0:00 both follow the room)
+        if (!mid) {
+            CHECK(G[0].own_mid == 1);  // (as before: the game's own clock ran over 24:00)
+            CHECK(G[0].c.st.midnights == 0 && !strstr(G[0].log, "midnight"));
+        } else {
+            CHECK(G[0].own_mid == 0);  // (never: the hold stopped short and stepped over 24:00)
+            CHECK(worst_before < 24.0 - CLOCK_MID_H + CLOCK_STEP_H + 0.005);
+            CHECK(G[0].c.st.midnights == 1 && count_str(G[0].log, "guest: midnight: our hold stops at 23.90") == 1);
+            CHECK(G[0].plays == 0);  // (nothing owed: the room's count did not change)
+        }
+    }
+    // mclockmid 1, the room's own Blood Moon at its midnight (count 4 -> 5): our game plays the owed one; no hold while it plays
+    guest_setup(12, false, true);
+    G[0].leak = true, G[0].c.midskip = true;
+    st_raw(g_now, 23.95, CLOCK_RATE_NORMAL, -1, 4, 26);
+    run_for(2000, 1, true);
+    CHECK(G[0].c.mid_in && HNEAR(G[0].hour, 23.9, CLOCK_STEP_H + 0.005));
+    st_raw(g_now, 23.98, CLOCK_RATE_NORMAL, -1, 5, 26);
+    run(16, 1, true);
+    CHECK(G[0].plays == 1 && G[0].busy);
+    int hb = G[0].holds_busy;
+    run_for(1000, 1, true);
+    CHECK(G[0].holds_busy == hb && !G[0].busy);
+    // a value far from midnight: nothing changes (no midnight line again)
+    st_raw(g_now, 9, CLOCK_RATE_NORMAL, -1, 5, 26);
+    run_for(3000, 1, true);
+    CHECK(!G[0].c.mid_in && HNEAR(G[0].hour, 9 + 3.0 / 60, CLOCK_STEP_H + 0.005) && G[0].c.st.midnights == 1);
+    // a second night = one more line
+    st_raw(g_now, 23.92, CLOCK_RATE_NORMAL, -1, 5, 26);
+    run_for(2000, 1, true);
+    CHECK(G[0].c.st.midnights == 2 && G[0].own_mid == 0);
+}
+
+// (s292 killsroommoon) clock_room_moons: the count as a guest follows it, -1 for a leader / off / not known yet
+static void test_room_moons(void) {
+    guest_setup(12, false, true);
+    CHECK(clock_room_moons(&G[0].c) == -1);  // (off: no frame yet)
+    st_raw(g_now, 12, CLOCK_RATE_NORMAL, -1, -1, 24);  // (24 bytes: no count)
+    run(16, 1, true);
+    CHECK(G[0].c.role == CLOCK_GUEST && clock_room_moons(&G[0].c) == -1);
+    st_raw(g_now, 12, CLOCK_RATE_NORMAL, -1, 250, 26);
+    run(16, 1, true);
+    CHECK(clock_room_moons(&G[0].c) == 250 && G[0].plays == 0);  // (the first count is adopted, never played)
+    st_raw(g_now, 12, CLOCK_RATE_NORMAL, -1, 251, 26);
+    run(16, 1, true);
+    CHECK(clock_room_moons(&G[0].c) == 251 && G[0].plays == 1);
+    run(16, 1, false);  // (the key off: off)
+    CHECK(G[0].c.role == CLOCK_OFF && clock_room_moons(&G[0].c) == -1);
+    // a leader: its own game's count, so -1 here
+    st_reset(), game_new(0, 12, false, true), st_join(0), st_deliver();
+    G[0].moons = 3;
+    run_for(2000, 1, true);
+    CHECK(G[0].c.role == CLOCK_LEADER && clock_room_moons(&G[0].c) == -1);
+}
+#endif
+
 int main(void) {
     test_wire();
     test_leader();
@@ -1023,6 +1103,8 @@ int main(void) {
     test_take_fresh();
     test_back_after_jump();
 #ifndef CLOCK_TEST_OLD
+    test_midnight();
+    test_room_moons();
     test_take_title();
     test_take_key_off();
     test_reload();

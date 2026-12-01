@@ -56,6 +56,22 @@
 #define ES_HIT_HOLD_MS 4000     // GUESS: default `set eshitms`: the owner's hits keep "closer" claims off this long
 #define ES_HIT_HOLD_MIN 500     // (eshitms clamp)
 #define ES_HIT_HOLD_MAX 30000
+// (s292 kills, `set eskilled 1`, default 1 since the s292d lab; 0 = the elections exactly as before) an enemy that died in the room (our own kill, or a friend's
+// EDMG kill: any actor, animals too) is never claimed or sent by us again, and samples of it are not taken, for ES_DEAD_MS. Room s292c
+// x1 / boar: pc killed it, copy2 (68 m off, no damage call there: it stayed alive) took it back ("stale owner: claim") and kept sending
+// a living copy of it. The kill itself still rides the exe's next damage call there (it dies when a player comes near).
+// A dead one is never a puppet here either: its own brain runs (the killer's game: its death plays as BotW's own; a far game: it
+// acts on its own, unsynced, until its kill rides), as with esync off.
+#define ES_DEAD_MS 300000       // GUESS: long enough for a far enemy to wait for its death ride, short enough for a respawn (animals)
+// (s293 mpsec6, review 2 N3) NEAR: a player takes / runs an enemy that is loaded HERE only while his feet are not more than
+// ES_NEAR_M farther from it (where our game has it) than the nearest other player we know (us included, never a player on
+// another map). The election makes the nearest player the owner (es_elect), a "closer" hand-over needs ES_HANDOVER_M for
+// ES_HANDOVER_MS, and the two games' views of the players are ES_INTERP_MS + a one-way trip apart, so an honest owner is
+// farther than the nearest by at most ES_HANDOVER_M plus what the enemy and the players move during one hand-over
+// (GUESS: ~1.5 s at a horse's ~20 m/s = 30 m). 40 m = that with room to spare. A friend 10 km away no longer owns the enemy
+// next to us (review 2: 198 of 200 claims); his samples / sensor events of it are dropped (counted rx_far), so he goes stale
+// and the nearest takes it. The glue sets near_m (UDP room); 0 = no check (Melty rooms: as before).
+#define ES_NEAR_M 40.0f
 
 typedef NetEsEnt EsState;       // the state struct of the exe interface = the wire entry (40 B)
 typedef NetEsEv EsEvent;        // sensor event of the exe interface (seq is filled by the DLL)
@@ -101,6 +117,8 @@ typedef struct {
     uint64_t claim_ban, yield_ms;     //   0 = never: a refused claim / we yielded to a claim at this time
     uint64_t hit_ms, hit_blk;         // s195: my Sora's last hit on it (0 never); the hit last counted as blocked
     bool o_held, o_hot, closer_blk;   //   the owner's newest sample had ES_FL_HELD / ES_FL_HOT; a "closer" claim is blocked now
+    uint64_t dead_ms;                 // s292 eskilled: when it died in the room (0 = not known dead)
+    bool dead_held;                   //   a claim of it was held off (counted once)
 } EsEnt;
 typedef struct {
     uint32_t tx_ent, tx_ev, tx_pkt, tx_bytes, rx_ent, rx_ev, rx_pkt, rx_bytes, rx_dup, rx_bad, rx_notowner, rx_conflict, rx_off, rx_ev_dup, rx_ev_notowner,
@@ -109,6 +127,8 @@ typedef struct {
     uint32_t pup_apply, pup_notlocal, pup_nosample, steps;  // s179 diag: puppet frames applied / skipped (not in this frame's enum, no fresh sample)
     uint32_t hit_sync;                // s195b: hit claims made at the hit itself (es_note_hit; also counted in hit_claims)
     uint32_t hit_notes, hit_claims, hit_blocked, closer_blocked, tx_held;  // s195: hits noted, hit claims, hits blocked (owner HOT), closer blocked (HELD), held samples sent
+    uint32_t dead_marks, dead_claim, dead_tx, dead_rx;  // s292 eskilled: deaths noted; claims / sends / samples skipped for a dead one
+    uint32_t rx_far, rx_ev_far, pup_far;  // s293 mpsec6 N3: samples / sensor events / puppet frames of a local enemy from an owner not near it
 } EsStats;
 typedef struct {
     EsEnt e[ES_MAX];
@@ -125,6 +145,9 @@ typedef struct {
     // receiver for events whose name is ES_EV_CLUB (never handed to the exe's puppet_sensor). now = GetTickCount64 ms.
     int (*take_extra)(EsEvent *out, int max);
     void (*on_extra)(const EsEvent *ev, uint64_t now);
+    bool dead_on;                     // s292 eskilled (set by the glue every tick)
+    void (*on_yield)(uint32_t hid, uint64_t now);  // s292 edmgcarry: an enemy we owned went to somebody else (es_assign); NULL = none
+    float near_m;                     // s293 mpsec6 N3: ES_NEAR_M (set by the glue on the UDP path); 0 = no near check
 } EsCtx;
 #define ES_EV_CLUB 0x434c5542u        // 'CLUB': a rod / club hit ON / OFF of the owner's Bokoblin swing (sora_esa_probe.h), params = timing
 typedef struct { EsState ent[ES_MAX]; int nent; } EsOut;
@@ -179,6 +202,10 @@ static inline void es_drop_events(EsCtx *c, uint32_t hid) {
             c->nevq--;
         } else i++;
 }
+// s292 eskilled: this one died in the room lately (never claimed / sent / followed by us)
+static inline bool es_dead(const EsCtx *c, const EsEnt *e, uint64_t now) {
+    return c->dead_on && e->dead_ms && es_age(now, e->dead_ms) < ES_DEAD_MS;
+}
 static inline void es_sensors_off(EsCtx *c, EsEnt *e) {
     if (e->local && c->io.puppet_sensor) c->io.puppet_sensor(e->hid, 0, 0, NULL), c->st.sensor_off++;
 }
@@ -200,16 +227,40 @@ static inline int es_nearest(const EsCtx *c, const float *p, int excl) {
     return best;
 }
 
+// (s293 mpsec6 N3) may player `id` own / move local enemy e (see ES_NEAR_M)? Not loaded here (no body to move) or no check: yes
+static inline bool es_near_ok(const EsCtx *c, const EsEnt *e, int id) {
+    if (c->near_m <= 0 || !e->local || !e->have_pos || id == c->me) return true;
+    int si = es_pidx(c, id);
+    if (si < 0) return false;
+    float ds = es_dist(c->pl[si].pos, e->pos), best = INFINITY;
+    for (int i = 0; i < c->np; i++) {
+        if (i == si || (c->pl[i].away && c->pl[i].id != c->me)) continue;  // (our own feet are of this map even when we are down)
+        float d = es_dist(c->pl[i].pos, e->pos);
+        if (d < best) best = d;
+    }
+    return ds <= best + c->near_m;  // (nobody else known: best = inf, yes)
+}
 static void es_assign(EsCtx *c, EsEnt *e, int idx, const char *why, uint64_t now) {
     char b1[16], b2[16];
     int old = e->owner;
     ES_LOG("[esync] hid=%08x owner %s -> %s%s\n", e->hid, es_pname(c, old, b1), es_pname(c, c->pl[idx].id, b2), why);
+#ifdef EV_LOG
+    {
+        char eb1[24], eb2[24], eb3[48];
+        EV_LOG("esync.owner", "hid=%08x from=%s to=%s by=%s why=%s", e->hid,
+               ev_tok(es_pname(c, old, b1), eb1, sizeof eb1),
+               ev_tok(es_pname(c, c->pl[idx].id, b2), eb2, sizeof eb2),
+               c->pl[idx].id == c->me ? "self" : "peer",
+               ev_tok(why, eb3, sizeof eb3));
+    }
+#endif
     e->owner = c->pl[idx].id, e->alive_ms = now, e->cand = -1;
     e->o_held = e->o_hot = e->closer_blk = false;        // (s195: what the OLD owner's samples said is not the new owner's)
     if (old >= 0) c->st.handovers++;
     if (old >= 0) es_sensors_off(c, e);                  // (a sensor left on mid-swing would stay on)
     if (old == c->me || e->owner == c->me) es_drop_events(c, e->hid);
     e->nsm = 0;                                          // (ours: our own body is the truth now; his: never blend the old owner's samples into his - s180)
+    if (old == c->me && e->owner != c->me && c->on_yield) c->on_yield(e->hid, now);  // (s292 edmgcarry: our hits that did not land yet)
 }
 
 // s180: we take it: owner = me at once, our samples carry ES_FL_CLAIM until the old owner is quiet (es_claim_progress)
@@ -263,6 +314,7 @@ static bool es_note_hit(EsCtx *c, uint32_t hid, uint64_t now) {
     EsEnt *e = hid ? es_find(c, hid) : NULL;
     if (!e) return false;
     e->hit_ms = now ? now : 1;
+    if (es_dead(c, e, now)) { c->st.dead_claim++; return false; }  // (s292 eskilled)
     if (es_hit_claim_ok(c, e, now) != ES_HC_YES) return false;
     c->st.hit_claims++, c->st.hit_sync++;
     es_claim(c, e, " (hit: claim)", now);
@@ -273,6 +325,11 @@ static bool es_note_hit(EsCtx *c, uint32_t hid, uint64_t now) {
 
 static void es_elect(EsCtx *c, EsEnt *e, uint64_t now) {
     if (c->np == 0 || !e->have_pos) return;
+    if (es_dead(c, e, now)) {                            // (s292 eskilled: dead in the room: nobody new, no claim of ours)
+        if (!e->dead_held && e->owner != c->me && (e->owner < 0 || es_age(now, e->alive_ms) > ES_STALE_MS)) e->dead_held = true, c->st.dead_claim++;
+        e->cand = -1;
+        return;
+    }
     if (e->claim_from >= 0) { es_claim_progress(c, e, now); return; }
     if (e->owner < 0) {                                  // nobody yet: everybody elects the nearest (double claims: es_on_recv tie-break)
         int n = es_nearest(c, e->pos, -1);
@@ -328,11 +385,12 @@ static bool es_target(const EsEnt *e, uint64_t now, EsState *out) {
         float t = span ? (float)el / (float)span : 1.0f;
         if (t > 1) t = 1;
         for (int k = 0; k < 3; k++) out->pos[k] = a->pos[k] + (b->pos[k] - a->pos[k]) * t;
-        float dy = b->yaw - a->yaw;
-        const float pi = 3.14159265f;
-        while (dy > pi) dy -= 2 * pi;
-        while (dy < -pi) dy += 2 * pi;
-        out->yaw = a->yaw + dy * t;
+        // (s293 mpsec5 LOW) into [-pi, pi] in one step: the while loops ran |dy| / 2pi times (yaws up to 1e6 from the wire =
+        // 160000 turns a sample)
+        double dy = fmod((double)b->yaw - (double)a->yaw, 2.0 * 3.14159265358979);
+        if (dy > 3.14159265358979) dy -= 2.0 * 3.14159265358979;
+        else if (dy < -3.14159265358979) dy += 2.0 * 3.14159265358979;
+        out->yaw = (float)(a->yaw + dy * t);
     } else if (el > ES_HOLD_MS) el = ES_HOLD_MS;
     if (a->frame != 0.0f) out->frame = a->frame + (float)el * ES_ANIM_FPS / 1000.0f;  // (0 = unknown: never advanced)
     return true;
@@ -405,7 +463,8 @@ static void es_step(EsCtx *c, uint64_t now, EsOut *out) {
         if (!was_local[i]) e->brain = -1;                 // (just (re)loaded here: tell the exe again)
         if (e->owner == c->me || e->owner < 0) {
             if (e->brain != 1) c->io.set_brain(e->hid, 1), e->brain = 1;
-            if (e->owner == c->me && e->cur_ok && due) {
+            if (e->owner == c->me && e->cur_ok && due && es_dead(c, e, now)) c->st.dead_tx++;  // (s292 eskilled: a dead one is not sent)
+            else if (e->owner == c->me && e->cur_ok && due) {
                 if (out->nent < ES_MAX) {
                     out->ent[out->nent] = e->cur;
                     if (e->claim_from >= 0) out->ent[out->nent].flags |= ES_FL_CLAIM, c->st.tx_claim++;  // (s180)
@@ -421,7 +480,9 @@ static void es_step(EsCtx *c, uint64_t now, EsOut *out) {
             continue;
         }
         bool have = e->nsm > 0 && es_age(now, e->sm[e->nsm - 1].at) <= ES_STALE_MS;
-        if (!have) c->st.pup_nosample++;
+        if (have && !es_near_ok(c, e, e->owner)) have = false, c->st.pup_far++;  // (s293 mpsec6 N3: just loaded here, his samples came before)
+        if (have && es_dead(c, e, now)) have = false, c->st.dead_rx++;  // (s292 eskilled: dead in the room: its own brain here, never a puppet)
+        else if (!have) c->st.pup_nosample++;
         if (!have) {                                      // owner not heard from: the brain runs again (the election hands it on)
             if (e->brain == 0) es_sensors_off(c, e);
             if (e->brain != 1) c->io.set_brain(e->hid, 1), e->brain = 1;
@@ -487,10 +548,12 @@ static void es_on_recv(EsCtx *c, uint8_t sender, const EsState *s, int ns, const
         c->st.rx_ent++;
         EsEnt *e = es_get(c, s[i].hid, now);
         if (!e) continue;
+        if (es_dead(c, e, now)) { c->st.dead_rx++, e->touch_ms = now; continue; }  // (s292 eskilled: a living copy of a dead one: not followed)
         if (!e->local) e->pos[0] = s[i].pos[0], e->pos[1] = s[i].pos[1], e->pos[2] = s[i].pos[2], e->have_pos = true;
         e->touch_ms = now;
         bool claim = (s[i].flags & ES_FL_CLAIM) != 0;
         int si = es_pidx(c, sender);
+        if (!es_near_ok(c, e, sender)) { c->st.rx_far++; continue; }  // (s293 mpsec6 N3: not near our copy of it: no claim, no sample)
         if (e->owner < 0) {                               // first we hear of it: the sender claims it, we believe him
             es_assign(c, e, si, claim ? " (claim)" : " (first sample)", now);
         } else if (e->owner == c->me) {
@@ -528,6 +591,7 @@ static void es_on_recv(EsCtx *c, uint8_t sender, const EsState *s, int ns, const
         EsEnt *e = es_find(c, ev[i].hid);
         if (!e || e->owner != sender) { c->st.rx_ev_notowner++; continue; }
         if (!e->local) { c->st.rx_ev_nolocal++; continue; }
+        if (!es_near_ok(c, e, sender)) { c->st.rx_ev_far++; continue; }  // (s293 mpsec6 N3)
         if (ev[i].name == ES_EV_CLUB) {  // (s178: the DLL's club sync, not an exe sensor)
             if (c->on_extra) c->on_extra(&ev[i], now);
             if (c->log) ES_LOG("[esync] rx club hid=%08x %s at %u ms (evseq %u)\n", ev[i].hid, ev[i].on ? "ON" : "OFF", ev[i].params[0], ev[i].seq);
@@ -536,6 +600,17 @@ static void es_on_recv(EsCtx *c, uint8_t sender, const EsState *s, int ns, const
         if (c->io.puppet_sensor) c->io.puppet_sensor(ev[i].hid, ev[i].on, ev[i].name, ev[i].params);
         if (c->log) ES_LOG("[esync] rx sensor hid=%08x %s name %08x (evseq %u)\n", ev[i].hid, ev[i].on ? "ON" : "OFF", ev[i].name, ev[i].seq);
     }
+}
+
+// s292 eskilled: hid died in the room (our kill / a friend's EDMG kill). -> 1 = newly marked (eskilled on), 0 = not
+static int es_mark_dead(EsCtx *c, uint32_t hid, uint64_t now) {
+    if (!c->dead_on || !hid) return 0;
+    EsEnt *e = es_get(c, hid, now);
+    if (!e) return 0;
+    bool fresh = !es_dead(c, e, now);
+    e->dead_ms = now ? now : 1, e->cand = -1;
+    if (fresh) c->st.dead_marks++;
+    return fresh;
 }
 
 // esync off / net off: every brain we stopped runs again, every sensor we forced is cleared, the table is empty
@@ -561,6 +636,7 @@ static bool g_net_esync;      // live "set esync 1" (default 0 = today's behavio
 static bool g_net_esynclog;   // live "set esynclog 1"
 static bool g_net_eshit = true;   // s195 live "set eshit 0|1": hit claims + HELD / HOT (s196: default 1, user verified; 0 = the elections exactly as before)
 static int g_net_eshitms = ES_HIT_HOLD_MS;  // s195 live "set eshitms <ms>" (clamped ES_HIT_HOLD_MIN..MAX)
+static bool g_net_eskilled = true;  // s292 live "set eskilled 0|1" (default 1 since the s292d lab; 0 = as before): an enemy that died in the room is never claimed / sent / followed again
 static bool g_net_esdead = true;  // s195 live "set esdead 0|1": a dead player (NET.dead / SNAP NF_DEAD) is "away" in the election (s196: default 1, user verified)
 
 static struct { bool bound, active; EsCtx c; uint16_t seq; } NETES;
@@ -621,6 +697,8 @@ static void net_esync_tick(const float link_pos[3], uint64_t now) {
     EsCtx *c = &NETES.c;
     if (!NETES.active) NETES.active = true, c->t0 = now, memset(&c->st, 0, sizeof c->st), NETES.seq = (uint16_t)(now * 2654435761u >> 8);
     c->me = NET.me, c->log = g_net_esynclog, c->hit_on = g_net_eshit, c->hit_hold_ms = (uint32_t)g_net_eshitms;  // (s195)
+    c->dead_on = g_net_eskilled, c->on_yield = net_edmg_on_yield;  // (s292 kills: eskilled, edmgcarry; each key 0 = nothing)
+    c->near_m = NET.melty ? 0 : ES_NEAR_M;  // (s293 mpsec6 N3: the UDP room; Melty rooms as before)
     if (!link_pos || NET.loading || !NET.have_feet) return;  // (no world: nothing to run, nothing to send)
     EsPlayer pl[ES_PLAYERS];
     memset(pl, 0, sizeof pl);  // (s191: away 0 unless set)
@@ -655,8 +733,18 @@ static void net_esync_tick(const float link_pos[3], uint64_t now) {
     es_packets(c, &out, gate, NET.me, &NETES.seq, net_esync_send, &t);
 }
 
+// (s292 eskilled, from sora_net_edmg.h) hid died in the room: our own kill or a friend's EDMG kill
+static void net_esync_dead(uint32_t hid, uint64_t now) {
+    if (!g_net_eskilled || !g_net_esync || !NETES.active || !hid) return;
+    NETES.c.dead_on = true;
+    EsEnt *e0 = es_find(&NETES.c, hid);
+    bool ours = e0 && e0->owner == NETES.c.me;
+    if (es_mark_dead(&NETES.c, hid, now) && g_net_esynclog)
+        LOG("[esync] hid=%08x died in the room: not claimed, sent or followed here for %d s%s\n", hid, ES_DEAD_MS / 1000, ours ? " (it was ours: no more samples of it)" : "");
+}
+
 // a NET_ESYNC packet from slot k (header already checked by net_unpack_ex)
-static void net_esync_recv(int k, const uint8_t *buf, int n) {
+static void net_esync_recv(int k, const uint8_t *buf, int n, uint64_t now) {  // (s295: now = the tick's clock, as every other receive)
     NetPeerSlot *sl = &NET.slot[k];
     EsCtx *c = &NETES.c;
     NetEsEnt e[NET_ESYNC_MAX];
@@ -670,7 +758,7 @@ static void net_esync_recv(int k, const uint8_t *buf, int n) {
     c->st.rx_pkt++, c->st.rx_bytes += (uint32_t)n;
     if (g_net_esynclog)
         for (int i = 0; i < ne; i++) ES_LOG("[esync] rx peer %d hid=%08x pos %.1f %.1f %.1f yaw %.2f (seq %u)\n", k + 1, e[i].hid, e[i].pos[0], e[i].pos[1], e[i].pos[2], e[i].yaw, (unsigned)sq);
-    es_on_recv(c, sl->p.player, e, ne, v, nv, &sl->esev, GetTickCount64());
+    es_on_recv(c, sl->p.player, e, ne, v, nv, &sl->esev, now);
 }
 
 static void net_esync_diag(void) {
@@ -685,5 +773,9 @@ static void net_esync_diag(void) {
     LOG("[esync] hit claim %s (hold %d ms): hits noted %u, hit claims %u (%u at the hit), hits blocked (owner still hitting) %u, closer claims blocked (owner fighting it) %u, "
         "held samples sent %u; dead players %s\n", g_net_eshit ? "on" : "OFF (set eshit 1)", g_net_eshitms, c->st.hit_notes, c->st.hit_claims, c->st.hit_sync, c->st.hit_blocked,
         c->st.closer_blocked, c->st.tx_held, g_net_esdead ? "away (set esdead 0 = as before)" : "count as before (set esdead 1)");
+    LOG("[esync] killed enemies %s: deaths noted %u, claims skipped %u, samples not sent %u, samples / frames not followed %u\n",
+        g_net_eskilled ? "never claimed / sent again (eskilled)" : "as before (set eskilled 1)", c->st.dead_marks, c->st.dead_claim, c->st.dead_tx, c->st.dead_rx);
+    LOG("[esync] near check %s: samples %u / sensor events %u / puppet frames %u of an enemy loaded here not taken from an owner farther than the nearest player + %.0f m\n",
+        c->near_m > 0 ? "on (UDP room)" : "off (Melty room)", c->st.rx_far, c->st.rx_ev_far, c->st.pup_far, (double)ES_NEAR_M);
 }
 #endif

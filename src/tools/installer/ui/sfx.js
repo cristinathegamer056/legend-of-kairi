@@ -6,7 +6,7 @@
   const NAMES = ["move", "ok", "back", "done"];
   const VOL = 0.35;
   const TOKEN = new URLSearchParams(location.search).get("t") || "";
-  const BACK_IDS = new Set(["b-back", "b-cback", "b-cancel"]);
+  const BACK_IDS = new Set(["b-back", "b-cback", "b-cancel", "b-fback"]);   // (s292 b-fback: Invite friends)
   let ctx = null, gain = null, bufs = {}, avail = false, loading = false, lastStatus = null, lastMove = 0;
   let muted = false;
   try { muted = localStorage.getItem("kairiSfxMuted") === "1"; } catch (e) { /* storage blocked */ }

@@ -51,11 +51,17 @@ ask() {  # ask <question> -> REPLY (a path; ~ expanded)
     REPLY=${REPLY/#\~/$HOME}; REPLY=${REPLY%/}
 }
 
-echo "== Legend of Kairi $VERSION for Linux / Steam Deck (single player, Savage Wind $SW_WANT)"
+# (s293 twopkg) which download this is: manifest.json "multiplayer": true = the multiplayer one (kairi-mp.sh), else single player
+KIND="single player"; MP=0
+if python3 -I -B -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("multiplayer") is True else 1)' "$HERE/manifest.json" 2>/dev/null; then
+    KIND=multiplayer; MP=1
+fi
+echo "== Legend of Kairi $VERSION for Linux / Steam Deck ($KIND, Savage Wind $SW_WANT)"
 # ---- 1. checks
 [ -n "$VERSION" ] && [ -f "$HERE/manifest.json" ] && [ -f "$HERE/data-manifest.json" ] && [ -d "$HERE/bin" ] \
     && [ -x "$HERE/kit/python/bin/python3" ] && [ -f "$HERE/tools/sorabuild/sorabuild.py" ] \
     || die "run install.sh from the unpacked Legend of Kairi folder (it needs its bin/, kit/ and tools/ folders)"
+[ $MP = 0 ] || [ -f "$HERE/kairi-mp.sh" ] || die "this multiplayer package has no kairi-mp.sh (a damaged download?)"
 [ "$(uname -m)" = x86_64 ] || die "this release is for x86_64 Linux only"
 [ "$(id -u)" != 0 ] || die "do not run this as root (no sudo needed)"
 for t in python3 sha1sum sha256sum df comm; do command -v $t >/dev/null 2>&1 || die "'$t' is missing on this system"; done
@@ -76,7 +82,7 @@ pgrep -f "^$ROOT/bin/savagewind" >/dev/null 2>&1 && die "Legend of Kairi is runn
 GAME_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["game_id"])' "$HERE/manifest.json") || die "manifest.json unreadable"
 BUILD_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["build_id"])' "$HERE/manifest.json") || die "manifest.json unreadable"
 OLD=""; [ -f "$ROOT/VERSION" ] && OLD=$(cat "$ROOT/VERSION")
-if [ -n "$OLD" ]; then note "updating the install in $ROOT ($OLD -> $VERSION): saves and settings are kept"; else note "new install in $ROOT"; fi
+if [ -n "$OLD" ]; then note "updating the install in $ROOT ($OLD -> $VERSION, $KIND): saves and settings are kept"; else note "new install in $ROOT ($KIND)"; fi
 free_gb() { df -Pk "$1" | awk 'NR==2 {printf "%d", $4/1048576}'; }
 KIT="$HERE/kit"
 KPY="$KIT/python/bin/python3"
@@ -182,12 +188,20 @@ export WINEPREFIX="$BUILD/pfx" WINEDEBUG="\${WINEDEBUG:--all}" WINEDLLOVERRIDES=
 exec "$PROTON/files/bin/wine" "\$@"
 EOF
     chmod +x "$BUILD/wine.sh"
-    python3 -I -B - "$BUILD/config.json" "$KIT" "$KH2" "$KH2_EXE" "$ROOT/sw/extracted/romfs" "$BUILD" <<'EOF' || die "cannot write $BUILD/config.json"
+    python3 -I -B - "$BUILD/config.json" "$KIT" "$KH2" "$KH2_EXE" "$ROOT/sw/extracted/romfs" "$BUILD" "$HERE/manifest.json" <<'EOF' || die "cannot write $BUILD/config.json"
 import json, os, sys
-p, kit, kh2, exe, romfs, b = sys.argv[1:7]
-json.dump({"kit": kit, "kh2img": os.path.join(kh2, "Image", "dt"), "kh2exe": os.path.join(kh2, exe), "romfs": romfs,
-           "out": os.path.join(b, "out"), "work": os.path.join(b, "work"), "wine": os.path.join(b, "wine.sh"),
-           "fx": "fxrec", "sounds": "recipe", "fx_keep": "used"}, open(p, "w", encoding="utf-8"), indent=1)
+p, kit, kh2, exe, romfs, b, manp = sys.argv[1:8]
+cfg = {"kit": kit, "kh2img": os.path.join(kh2, "Image", "dt"), "kh2exe": os.path.join(kh2, exe), "romfs": romfs,
+       "out": os.path.join(b, "out"), "work": os.path.join(b, "work"), "wine": os.path.join(b, "wine.sh"),
+       "fx": "fxrec", "sounds": "recipe", "fx_keep": "used"}
+try:   # (neon s304-6) honor package manifest data.optin (e.g. nethorse from package_linux.sh --optin nethorse)
+    opt = json.load(open(manp, encoding="utf-8")).get("data", {}).get("optin") or []
+except (OSError, ValueError, AttributeError):
+    opt = []
+for k in ("nethorse",):
+    if isinstance(opt, list) and k in opt:
+        cfg[k] = True
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=1)
 EOF
     # the KH2 files first (a minute or two): a modded KH2 is refused here, before the long steps
     note "reading the KINGDOM HEARTS II files the mod needs (only read: nothing in your KH2 folder is changed)..."
@@ -323,11 +337,20 @@ fi
 [ -d "$ROOT/bin" ] && mv "$ROOT/bin" "$ROOT/bin.old"
 mv "$ROOT/bin.new" "$ROOT/bin" || die "could not put the new bin/ in place"
 # (a new file + rename, never written in place: update.sh may be the script running this one)
-for f in manifest.json data-manifest.json VERSION README-DECK.md kairi.sh update.sh; do
+# (s293 twopkg) kairi-mp.sh only from the multiplayer package; the single-player one removes it (multiplayer.txt, your friend +
+# room key, stays: installing the multiplayer package again uses it)
+FILES="manifest.json data-manifest.json VERSION README-DECK.md kairi.sh update.sh"
+[ $MP = 1 ] && FILES="$FILES kairi-mp.sh"
+for f in $FILES; do
     cp -f "$HERE/$f" "$ROOT/$f.new" && mv -f "$ROOT/$f.new" "$ROOT/$f" || die "copy of $f failed"
 done
+if [ $MP = 0 ] && [ -e "$ROOT/kairi-mp.sh" ]; then
+    rm -f "$ROOT/kairi-mp.sh"
+    note "removed kairi-mp.sh: this is the single-player download (for co-op install the multiplayer one; multiplayer.txt is kept). Remove its Steam shortcut too."
+fi
 rm -rf "$ROOT/LICENSES"; cp -a "$HERE/LICENSES" "$ROOT/LICENSES"
 chmod +x "$ROOT/kairi.sh" "$ROOT/update.sh" "$ROOT/bin/savagewind"
+[ $MP = 1 ] && chmod +x "$ROOT/kairi-mp.sh"
 echo "$GAME_ID" > "$ROOT/data/GAME_ID"
 echo "$BUILD_ID" > "$ROOT/data/BUILD_ID"
 rm -rf "$ROOT/bin.old" "$ROOT/data.old" "$BUILD"

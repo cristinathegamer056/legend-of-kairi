@@ -43,6 +43,11 @@ static void net_send_to(uint32_t ip, uint16_t port, const uint8_t *b, int n) {
     memcpy(g_tx[g_ntx].b, b, (size_t)n), g_tx[g_ntx].n = n, g_tx[g_ntx].ip = ip, g_tx[g_ntx].port = port;
     g_ntx++;
 }
+// (s309 duel) the transport this game sits on (dg_transport): DGT_MELTY a Melty room (NET.melty: events once, no UDP resends, the
+// default), DGT_UDP_REL the keyed UDP path with its reliable layer (sora_net_udp.h nudp_rel_active: !NET.melty, events once),
+// DGT_UDP_RAW the UDP path without it (netrel 0 / no key: sora_net_duel.h's own DU_RESENDS copies)
+static int g_dg_tr = DGT_MELTY;
+static bool net_rel_path(void) { return NET.melty || g_dg_tr == DGT_UDP_REL; }  // (s292: sora_net_udp.h's; the UDP reliable layer itself is not in this test)
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -210,6 +215,15 @@ static void sora_fx_kill(int h) { if (h >= 0 && h < 32 && g_fx_live[h]) g_fx_liv
 static volatile int g_link_rides;
 static bool nh_rides(int k, uint64_t now) { (void)k, (void)now; return false; }
 static float nh_puppet_near(const float at[3]) { (void)at; return -1.0f; }
+// (s309 duelhorseall) sora_duel.h's actor walk (sora_net_objs.h in the game): here the test says where the nearest GameRomHorse is
+#define DU_OWN_HORSE_STUB
+static float g_dg_horse_m = -1.0f;
+static int g_dg_horse_scans;
+static float du_own_horse_scan(const float at[3]) { (void)at; g_dg_horse_scans++; return g_dg_horse_m; }
+// (s311 duelprompt) sora_duel.h's read of BotW's chosen Action target (sora_duel_att.h): here the test says the code (0 = none)
+#define DU_ATT_STUB
+static uint32_t g_dg_att;
+static uint32_t du_att_scan(void) { return g_dg_att; }
 
 
 #include "sora_duel.h"
@@ -221,6 +235,8 @@ static void dg_reset(uint8_t me) {
     DU.k = -1, DU.ring_fx = -1, DU.fake_mark_fx = -1, DU.hits_seen = -1, DU.hit_swing = -1, DU.last_digit = -9;  // (= its initializer)
     memset(&DUS, 0, sizeof DUS), memset(&NETD, 0, sizeof NETD), memset(&DMP, 0, sizeof DMP), memset(&NET, 0, sizeof NET);
     NET.on = true, NET.melty = true, NET.driven = true, NET.me = me;  // (a Melty room: events once, no UDP resends)
+    g_dg_tr = DGT_MELTY, g_dg_horse_m = -1.0f, g_dg_horse_scans = 0, g_du_horse_all = 0, g_du_horse_m = DU_HORSE_M;  // (s309)
+    g_dg_att = 0, memset(&DUATT, 0, sizeof DUATT);  // (s311)
     g_duel = true, g_duel_log = false, g_du_limit_s = 180, g_du_near_m = DU_NEAR_M, g_du_ring_m = DU_RING_M, g_du_enemy = 1;
     g_on = true, g_loading = false, TITLE.on = false, P.on = false, g_guard = true;
     g_body[0] = g_body[1] = g_body[2] = 0, S.face = 0;
@@ -279,7 +295,21 @@ static const DgPkt *dg_tx(int i) { return i >= 0 && i < g_ntx ? &g_tx[i] : NULL;
 static void dg_tx_clear(void) { g_ntx = 0; }
 static const char *dg_log(void) { return g_log; }
 static void dg_log_clear(void) { g_log[0] = 0; }
+// (s309 duel) the transport, the UDP resend clock, the slot's address moving (sora_net_udp.h nudp_slot_follow), the horse walk
+static void dg_transport(int t) { g_dg_tr = t, NET.melty = t == DGT_MELTY; }
+static void dg_tick(uint64_t now) { net_duel_tick(now); }
+static int dg_resent(void) { return (int)NETD.st.resent; }
+static void dg_peer_addr(int k, uint32_t ip, uint16_t port) { NET.slot[k].ip = ip, NET.slot[k].port = port; }
+static void dg_own_horse(float m) { g_dg_horse_m = m; }
+static bool dg_live_line(const char *ln) { return du_live_line(ln); }
+static void dg_face(float yaw) { S.face = yaw; }
+static int dg_horse_scans(void) { return g_dg_horse_scans; }
+static void dg_botw_action(uint32_t code) { g_dg_att = code; }  // (s311)
+static void dg_peer_snap(int k, uint16_t flags, int hp_pct, uint64_t at) {  // his next SNAP arrives at `at` (a stream that keeps going)
+    NetPeer *p = &NET.slot[k].p;
+    p->ring[0].flags = flags, p->ring[0].hp = (uint8_t)hp_pct, p->n = 1, p->at[0] = at, p->last_ms = at;
+}
 
 const DgGame DG_SELF = {DG_NAME, dg_reset, dg_peer, dg_no_pose, dg_body, dg_life, dg_pause, dg_block, dg_live_key, dg_ask, dg_accept,
                         dg_on_msg, dg_recv, dg_frame, dg_input, dg_spell, dg_idle_long, dg_view, dg_ntx, dg_tx, dg_tx_clear,
-                        dg_log, dg_log_clear};
+                        dg_log, dg_log_clear, dg_transport, dg_tick, dg_resent, dg_peer_addr, dg_own_horse, dg_horse_scans, dg_peer_snap, dg_live_line, dg_face, dg_botw_action};

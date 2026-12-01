@@ -419,6 +419,12 @@ static void test_pose_wire(void) {
     n = net_pack_objs(3, 11, r, 1, b, (int)sizeof b);
     b[NET_HDR + 1 + 30 + 2] = 0x07;
     CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && no == 1 && o[0].as[0] == 0 && o[0].h == 0x55aa1234u);
+    // (s292 mpsec) a path / space / dot letter: the name goes too (AS names are [A-Za-z0-9_-])
+    for (int c = 0; c < 4; c++) {
+        n = net_pack_objs(3, 11, r, 1, b, (int)sizeof b);
+        b[NET_HDR + 1 + 30 + 2] = (uint8_t)"/. %"[c];
+        CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && no == 1 && o[0].as[0] == 0);
+    }
     // a quaternion longer than 1, a NaN, a huge place, kind 3 with part 12: dropped
     n = net_pack_objs(3, 12, r, 1, b, (int)sizeof b);
     net_w32f(b + NET_HDR + 1 + 6, 0.9f), net_w32f(b + NET_HDR + 1 + 10, 0.9f);
@@ -769,6 +775,111 @@ static void test_horse(void) {
             round += c && nh_coat_name(c, cn) && cn[5] == NHC_LETTER[f] && (cn[7] - '0') * 10 + (cn[8] - '0') == fr;
         }
     CHECK(round == NHC_N * NH_COAT_FRAMES);
+    // (s292 rdoc) the frame the DLL sets on the puppet's coat AS = the one in its name (Coat_D_10 -> 10), -1 not known
+    CHECK(nh_coat_frame(nh_coat_byte(NHC_DOCILE, 10)) == 10 && nh_coat_frame(nh_coat_byte(NHC_TOUCHY, 0)) == 0);
+    CHECK(nh_coat_frame(nh_coat_byte(NHC_ZELDA, 31)) == 31 && nh_coat_frame(nh_coat_byte(NHC_EPONA, 0)) == 0);
+    CHECK(nh_coat_frame(0) == -1 && nh_coat_frame(NHC_N * NH_COAT_FRAMES + 1) == -1 && nh_coat_frame(255) == -1);
+    int fround = 0;
+    for (int f = 0; f < NHC_N; f++)
+        for (int fr = 0; fr < NH_COAT_FRAMES; fr++) fround += nh_coat_frame(nh_coat_byte(f, fr)) == fr;
+    CHECK(fround == NHC_N * NH_COAT_FRAMES);
+}
+
+// (s292 mane) the mane / foot / shoe bytes on the wire (no NET_VERSION change: a horse record's AS bytes 24..26 when the name
+// ends by 23 letters; an older build zeroes them) and the pure helpers of sora_net_horse.h's nethorsemane
+static void test_mane(void) {
+    NetObjRec r[3], o[NET_OBJS_N];
+    memset(r, 0, sizeof r);
+    r[0].kind = NOR_HORSE, r[0].flags = NORH_HORSE, r[0].h = nh_crc32("GameRomHorse12");
+    rot_m(r[0].m, 0, 1, 0, 0.5, 100, 20, 300);
+    snprintf(r[0].as, sizeof r[0].as, "Move_Gear4");
+    r[0].coat = nh_coat_byte(NHC_DOCILE, 10), r[0].mane = nh_mane_byte("Horse_Link_Mane_09"), r[0].foot = 2, r[0].shoe = 1;
+    r[1] = r[0], r[1].kind = NOR_MOVER, r[1].flags = 0;   // (a mover: none of these bytes sent)
+    r[2] = r[0], r[2].flags = NORH_SADDLE;                // (a saddle record: sent as for a horse record, the DLL reads part 0 only)
+    uint8_t b[NET_PKT_MAX + 16], pl = 0;
+    uint16_t sq = 0;
+    int n = net_pack_objs(3, 20, r, 3, b, (int)sizeof b), no = 0;
+    CHECK(n == NET_HDR + 1 + 3 * NET_OBJS_REC);
+    CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && no == 3);
+    CHECK(o[0].mane == r[0].mane && o[0].foot == 2 && o[0].shoe == 1 && o[0].coat == r[0].coat && !strcmp(o[0].as, "Move_Gear4"));
+    CHECK(o[1].mane == 0 && o[1].foot == 0 && o[1].shoe == 0 && o[1].coat == 0 && !strcmp(o[1].as, "Move_Gear4"));
+    CHECK(o[2].mane == r[0].mane && o[2].foot == 2 && o[2].shoe == 1);
+    const int a0 = NET_HDR + 1 + 30;   // (record 0's AS bytes)
+    CHECK(b[a0 + NET_HORSE_X] == r[0].mane && b[a0 + NET_HORSE_X + 1] == 2 && b[a0 + NET_HORSE_X + 2] == 1 && b[a0 + NET_OBJS_AS - 1] == r[0].coat);
+    CHECK(b[a0 + NET_OBJS_REC + NET_HORSE_X] == 0 && b[a0 + NET_OBJS_REC + NET_HORSE_X + 1] == 0);  // (the mover's)
+    // an older build's record (zeros there) -> 0 0 0, the coat kept
+    b[a0 + NET_HORSE_X] = b[a0 + NET_HORSE_X + 1] = b[a0 + NET_HORSE_X + 2] = 0;
+    CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && o[0].mane == 0 && o[0].foot == 0 && o[0].shoe == 0 && o[0].coat == r[0].coat);
+    // a 23-letter AS name: the bytes still go; 24+ letters: the name wins, none of them sent or read
+    snprintf(r[0].as, sizeof r[0].as, "%s", "Courbette_For_Rodeo_123");   // (23)
+    n = net_pack_objs(3, 21, r, 1, b, (int)sizeof b);
+    CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && no == 1 && strlen(o[0].as) == 23 && o[0].mane == r[0].mane && o[0].shoe == 1);
+    snprintf(r[0].as, sizeof r[0].as, "%s", "Courbette_For_Rodeo_1234");  // (24)
+    n = net_pack_objs(3, 22, r, 1, b, (int)sizeof b);
+    CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && no == 1 && !strcmp(o[0].as, "Courbette_For_Rodeo_1234") && o[0].mane == 0 && o[0].foot == 0 && o[0].shoe == 0);
+    snprintf(r[0].as, sizeof r[0].as, "%s", "Horse_Link_Collar_Shader_Im");  // (27: the most, the coat still last)
+    n = net_pack_objs(3, 23, r, 1, b, (int)sizeof b);
+    CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && strlen(o[0].as) == 27 && o[0].coat == r[0].coat && o[0].mane == 0);
+    // no extras set (key off) = the s291 bytes exactly
+    NetObjRec q = r[0];
+    snprintf(q.as, sizeof q.as, "Wait");
+    q.mane = q.foot = q.shoe = 0;
+    n = net_pack_objs(3, 24, &q, 1, b, (int)sizeof b);
+    int zero = 0;
+    for (int i = NET_HORSE_X; i < NET_OBJS_AS - 1; i++) zero += b[a0 + i] == 0;
+    CHECK(zero == NET_OBJS_AS - 1 - NET_HORSE_X);
+    CHECK(net_unpack_objs(b, n, &pl, &sq, o, &no) && o[0].mane == 0 && !strcmp(o[0].as, "Wait"));
+
+    // the manes: byte <-> name, every one round trips, unknowns 0 / NULL
+    int mr = 0;
+    for (int i = 0; i < NH_MANE_N; i++) mr += nh_mane_byte(NH_MANES[i]) == i + 1 && !strcmp(nh_mane_name((uint8_t)(i + 1)), NH_MANES[i]);
+    CHECK(mr == NH_MANE_N);
+    CHECK(nh_mane_byte("Horse_Link_Mane") == 1 && nh_mane_byte("Horse_Link_Mane_09") == NH_MANE_N);
+    CHECK(nh_mane_byte("Horse_Link_Mane_Grabbed") == 0 && nh_mane_byte("") == 0 && nh_mane_byte(NULL) == 0 && nh_mane_byte("GameRomHorse12") == 0);
+    CHECK(!nh_mane_name(0) && !nh_mane_name(NH_MANE_N + 1) && !nh_mane_name(255));
+    CHECK(NH_MAP_CAP >= 64 + NH_MANE_N);
+    // which one shows: the awake one; neither / both awake: the main; none linked: -1
+    CHECK(nh_mane_pick(true, true, true, false) == 0 && nh_mane_pick(true, false, true, true) == 1);
+    CHECK(nh_mane_pick(true, false, true, false) == 0 && nh_mane_pick(true, true, true, true) == 0);
+    CHECK(nh_mane_pick(false, false, true, false) == 1 && nh_mane_pick(false, false, false, false) == -1 && nh_mane_pick(true, false, false, false) == 0);
+    // foot: Foot_Visibility in slot 5 only; Epona / Zelda frame 0; b7c 0..7 -> 1..8; a bad / unrolled b7c -> 0
+    CHECK(nh_foot_byte("Foot_Visibility", NHC_DOCILE, 1) == 2 && nh_foot_byte("Foot_Visibility", NHC_TOUCHY, 0) == 1);
+    CHECK(nh_foot_byte("Foot_Visibility", NHC_EPONA, 1) == 1 && nh_foot_byte("Foot_Visibility", NHC_ZELDA, 5) == 1);
+    CHECK(nh_foot_byte("Foot_Visibility", NHC_DOCILE, -1) == 0 && nh_foot_byte("Foot_Visibility", NHC_DOCILE, NH_VIS_FRAMES) == 0);
+    CHECK(nh_foot_byte("Foot_Visibility", -1, 7) == 8 && nh_foot_byte("Horseshoe", NHC_DOCILE, 1) == 0 && nh_foot_byte(NULL, 0, 1) == 0 && nh_foot_byte("", 0, 1) == 0);
+    // shoe: Horseshoe in slot 3 only; +0xb74 bit 4 -> frame 0 (byte 1), else frame 1 (byte 2)
+    CHECK(nh_shoe_byte("Horseshoe", 4) == 1 && nh_shoe_byte("Horseshoe", 0) == 2 && nh_shoe_byte("Horseshoe", 0xfffb) == 2 && nh_shoe_byte("Horseshoe", 0xffff) == 1);
+    CHECK(nh_shoe_byte("Foot_Visibility", 4) == 0 && nh_shoe_byte(NULL, 4) == 0);
+    CHECK(nh_vis_frame(1) == 0 && nh_vis_frame(2) == 1 && nh_vis_frame(NH_VIS_FRAMES) == NH_VIS_FRAMES - 1 && nh_vis_frame(0) == -1 && nh_vis_frame(NH_VIS_FRAMES + 1) == -1);
+    CHECK(nh_vis_frame(nh_shoe_byte("Horseshoe", 4)) == 0 && nh_vis_frame(nh_shoe_byte("Horseshoe", 0)) == 1);
+    // the mane puppet's collar AS by coat family
+    char cn[16];
+    CHECK(nh_mane_coat_name(nh_coat_byte(NHC_DOCILE, 10), cn) && !strcmp(cn, "ManeCoat_D"));
+    CHECK(nh_mane_coat_name(nh_coat_byte(NHC_TOUCHY, 30), cn) && !strcmp(cn, "ManeCoat_T"));
+    CHECK(nh_mane_coat_name(nh_coat_byte(NHC_EPONA, 0), cn) && !strcmp(cn, "ManeCoat_E"));
+    CHECK(nh_mane_coat_name(nh_coat_byte(NHC_ZELDA, 31), cn) && !strcmp(cn, "ManeCoat_Z"));
+    CHECK(!nh_mane_coat_name(0, cn) && cn[0] == 0 && !nh_mane_coat_name(NHC_N * NH_COAT_FRAMES + 1, cn) && cn[0] == 0);
+
+    // a worn AS: played once, refused ones asked again after retry_ms (max_fails), a worn one re-asserted every NH_REASSERT_MS;
+    // a new actor / id (a puppet re-made at the same address) / value starts over
+    NhWear w;
+    memset(&w, 0, sizeof w);
+    CHECK(nh_wear_due(&w, 0x100, 7, 0x0201, 0, 3) == 2);
+    nh_wear_done(&w, false, 0, 500);
+    CHECK(nh_wear_due(&w, 0x100, 7, 0x0201, 499, 3) == 0 && nh_wear_due(&w, 0x100, 7, 0x0201, 500, 3) == 2);
+    nh_wear_done(&w, false, 500, 500);
+    nh_wear_done(&w, false, 1000, 500);
+    CHECK(w.fails == 3 && nh_wear_due(&w, 0x100, 7, 0x0201, 5000, 3) == 0);   // (given up)
+    CHECK(nh_wear_due(&w, 0x100, 8, 0x0201, 5000, 3) == 2 && w.fails == 0);    // (re-made at the same address: a new id)
+    nh_wear_done(&w, true, 5000, 500);
+    CHECK(w.worn && nh_wear_due(&w, 0x100, 8, 0x0201, 5000 + NH_REASSERT_MS - 1, 3) == 0);
+    CHECK(nh_wear_due(&w, 0x100, 8, 0x0201, 5000 + NH_REASSERT_MS, 3) == 1);
+    nh_wear_done(&w, true, 6000, 500);
+    CHECK(nh_wear_due(&w, 0x100, 8, 0x0201, 6500, 3) == 0 && nh_wear_due(&w, 0x100, 8, 0x0201, 7000, 3) == 1);
+    CHECK(nh_wear_due(&w, 0x100, 8, 0x0102, 7000, 3) == 2 && !w.worn);           // (another value: play it)
+    CHECK(nh_wear_due(&w, 0x200, 8, 0x0102, 7000, 3) == 2 && w.actor == 0x200);  // (another actor)
+    for (int i = 0; i < 300; i++) nh_wear_done(&w, false, 0, 0);
+    CHECK(w.fails == 255);
 }
 
 // (s291 coat) the AS-slot calls: (mgr, TARGET, SLOT) / (action, name, w2, TARGET, SLOT), as BotW's code (the Horse's Collar AS:
@@ -822,6 +933,7 @@ int main(void) {
     test_rx_seq();
     test_movers();
     test_horse();
+    test_mane();
     test_as_slots();
     printf("net_objs_test: %d checks, %d failed: %s\n", runs, fails, fails ? "FAIL" : "all pass");
     return fails != 0;

@@ -52,6 +52,7 @@ WINDOW_TITLE = "Legend of Kairi"
 sys.path.insert(0, SBDIR)
 sys.path.insert(0, HERE)
 import gameside   # noqa: E402  (the last step: bin/ + the launcher)
+import pkgkind    # noqa: E402  (s293 twopkg: this download = single player or multiplayer: manifest.json "multiplayer")
 import swsetup    # noqa: E402  (s223: the Savage Wind version check + the in-place upgrade; s254: 0.6.0, from 0.5.3 / 0.4.1)
 SW_VERSION = swsetup.SW_WANT     # (s254) Savage Wind 0.6.0-alpha.6; a 0.5.3-alpha.5 / 0.4.1-alpha.4 folder is upgraded in place first
 import update     # noqa: E402  (s183: update an older install in place)
@@ -69,7 +70,19 @@ PHASES = [("kh2", "Unpack the KH2 files the mod needs"), ("bakes", "Bake Sora, t
           ("fxrec", "Record the KH2 effects"), ("fx", "Build the effect and sound packs"),
           ("other", "Build the HUD, sounds, text and logos"), ("verify", "Check every file"),
           ("game", "Set up the game program and the launcher")]
-GROUP_PHASE = {"bakes": "bakes", "fxrec": "fxrec", "fx": "fx", "hud": "other", "levels": "other", "logo": "other", "ragmap": "other", "ours": "other", "sounds": "other"}
+GROUP_PHASE = {"bakes": "bakes", "fxrec": "fxrec", "fx": "fx", "hud": "other", "levels": "other", "logo": "other", "ragmap": "other", "ours": "other", "sounds": "other", "nethorse": "other"}
+OPTIN_KEYS = ("nethorse",)   # (neon s304-6) opt-in sorabuild steps a GitHub release may turn on via manifest.json data.optin (matching melty-setup/build.py)
+
+
+def data_optin(root):
+    """(neon s304-6) the opt-in sorabuild steps this release turns ON: manifest.json data.optin (mkzip --optin),
+    filtered to known OPTIN_KEYS; [] when absent or unreadable."""
+    try:
+        with open(os.path.join(root, "manifest.json"), encoding="utf-8") as f:
+            got = json.load(f).get("data", {}).get("optin") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [k for k in OPTIN_KEYS if isinstance(got, list) and k in got]
 PHASE_W = {"kh2": 5, "verify": 25, "game": 2, "copy": 3, "sw": 2}
 COPY_PHASE = ("copy", "Bring the program files up to date")     # (s183) update only, before the others
 SW_PHASE = ("sw", "Get Savage Wind %s ready" % SW_VERSION)    # (s223) always first: an older folder is upgraded in place here
@@ -503,6 +516,11 @@ class State:
             VERSION = json.load(open(os.path.join(self.root, "manifest.json"), encoding="utf-8"))["version"]
         except (OSError, ValueError, KeyError):
             pass
+        # (s293 twopkg) the multiplayer download (mkzip --multiplayer) has the Invite friends box; the single-player one has none
+        try:
+            self.multiplayer = pkgkind.is_multi(json.load(open(os.path.join(self.root, "manifest.json"), encoding="utf-8")))
+        except (OSError, ValueError):
+            self.multiplayer = False
         self.kit = os.path.abspath(a.kit or os.path.join(self.root, "kit")).replace("\\", "/")
         self.kh2img_dev = a.kh2img
         self.stock_zip = getattr(a, "stock_zip", None)   # (s223, dev / tests) a local copy of the stock Savage Wind zip (its sha256 is still checked)
@@ -527,6 +545,13 @@ class State:
         except (OSError, ValueError):
             prev = {}
         self.set_sw(prev.get("sw", ""))
+        # (s292 mp1b, neon s304-7) the "Invite friends" box: {"peers", "key", "name", "port"} (also kept in the Multiplayer .bat);
+        # friends_now = saved in this run (wins over the .bat when the launchers are written); friends_gen = a save counter
+        fr = prev.get("friends") if isinstance(prev.get("friends"), dict) else {}
+        self.friends = gameside.clean_settings(fr)                                  # (s292 review L2) checked again on load
+        self.friends_now, self.friends_gen, self.mine_cache = False, 0, (0.0, None)
+        # (s292 review L5) a Save made while a run wrote the launchers: put into an existing launcher when that run ends any way
+        self.friends_pending = False
         kh = prev.get("kh2") or steam_kh2() or epic_kh2()
         self.set_kh2(kh, auto=bool(kh and not prev.get("kh2")))
         if os.path.isdir(os.path.join(self.root, "work", "done")) and any(
@@ -540,7 +565,7 @@ class State:
         path = path or self.settings_file
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump({"sw": self.sw["path"], "kh2": self.kh2["path"]}, f)
+            json.dump({"sw": self.sw["path"], "kh2": self.kh2["path"], "friends": getattr(self, "friends", {})}, f)
 
     # (s183) update an older install
     def set_upd(self, p):
@@ -650,7 +675,18 @@ class State:
                     "disk": self.disk(), "resumable": self.resumable, "phases": phases, "frac": round(frac, 4),
                     "elapsed": round(el), "eta": None if eta is None else round(eta), "error": self.error,
                     "build_id": self.build_id, "launchers": self.launchers, "seq": self.seq, "lines": lines, "sw_version": SW_VERSION,
-                    "sw_upgrade": bool(self.sw.get("info", {}).get("upgrade"))}
+                    "sw_upgrade": bool(self.sw.get("info", {}).get("upgrade")), "friends": self.friends_summary(),
+                    "multiplayer": self.multiplayer}
+
+    def friends_summary(self):
+        """(s292 mp1b) for the setup row: how many friends + whether a room key is set (never the values: the state is polled)"""
+        if not self.multiplayer:    # (s293 twopkg) the single-player download: no box
+            return {"n": 0, "key": False}
+        try:
+            peers, key = gameside.multi_values(self.dest(), dict(self.friends, now=self.friends_now))
+        except Exception:  # noqa: BLE001 - a summary only
+            return {"n": 0, "key": False}
+        return {"n": 0 if peers == gameside.PLACEHOLDER else len([p for p in peers.split(",") if p.strip()]), "key": bool(key)}
 
     def _eta(self, el):
         """seconds left: the rest of the serial work / PAR, never less than the longest step still to finish, scaled by
@@ -685,6 +721,8 @@ class State:
                # It goes WITH manifest.thispc.json's 14 kh2 pose / hit hashes (build id 45c0a1787e1e6909): change one = change
                # both, or the installer's verify step fails every Windows install.
                "pose": "kh2"}
+        for k in data_optin(self.root):   # (neon s304-6) e.g. nethorse: bake the 67 friend-horse overlay files when manifest.json data.optin lists it
+            cfg[k] = True
         p = os.path.join(root, "work", "install_config.json")
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8", newline="\n") as f:
@@ -788,8 +826,29 @@ class State:
         try:
             self._run2(gen)
         finally:
+            try:
+                self.flush_friends()
+            except Exception as e:  # noqa: BLE001 - a nicety: never keeps the update lock
+                self.add_log("[installer] Invite friends: not written into %s (%s)" % (gameside.MULTI, type(e).__name__))
             if self.mode == "update":
                 release_lock(os.path.join(self.dest(), ".installer-ui", "lock"))
+
+    def flush_friends(self):
+        """(s292 review L5) the box was saved while this run was writing the launchers and the run then failed or was stopped (the
+        done path writes it itself): put the values into the launcher that is there now, so the next installer start (where the
+        .bat wins over choices.json) still has them. No launcher = nothing to do (choices.json fills the first one)."""
+        with self.lock:
+            if not self.multiplayer or not self.friends_pending or self.status in ("running", "verifying"):
+                return
+            self.friends_pending = False
+            fr, bat = dict(self.friends), os.path.join(self.dest(), gameside.MULTI)
+            if not os.path.isfile(bat):
+                return
+            ok, wnote = gameside.set_multi_values(bat, fr["peers"], fr["key"], name=fr.get("name", ""),
+                                                  port=fr.get("port", gameside.NET_PORT), detail=True)
+            why = wnote if ok else gameside.FRIENDS_NOT_WRITTEN if gameside.multi_lines_there(bat) else gameside.FRIENDS_LATER
+        self.add_log("[installer] Invite friends: %s" % (
+            ("written into %s%s" % (gameside.MULTI, " (name/port at next install or update)" if why else "")) if ok else why))
 
     def _sw_phase(self, gen):
         """(s223) first: Savage Wind (swsetup.SW_WANT) with its game code for this release (an older folder upgraded in place; before
@@ -885,21 +944,32 @@ class State:
                 self.phase_state["verify"] = "done"
                 self.phase_state["game"] = "run"
             # (s177) the game side: bin/ into the install root + the two launchers (safe to repeat; never touches saves)
+            with self.lock:     # (s292 mp1b) the box's values as they are now; a Save while the launchers are written is put in after
+                fr, fgen = dict(self.friends, now=self.friends_now), self.friends_gen
             if upd:   # bin/ is already this release's (prepare): the game side only checks it + rewrites the launchers
-                self.launchers = gameside.install_game_side(self.dest(), self.sw["path"], self.add_log, release=self.dest())
+                self.launchers = gameside.install_game_side(self.dest(), self.sw["path"], self.add_log, release=self.dest(), friends=fr)
                 update.finish(self.dest(), self.add_log)
                 with self.lock:
                     self.set_upd(self.dest())     # it is this version now
             else:
-                self.launchers = gameside.install_game_side(self.root, self.sw["path"], self.add_log)
+                self.launchers = gameside.install_game_side(self.root, self.sw["path"], self.add_log, friends=fr)
             write_work_for(os.path.join(self.dest(), "work"), tag, "done")
             with self.lock:
                 if not self._live(gen):
                     return
                 self.phase_state["game"] = "done"
                 self.status, self.t1 = "done", time.time()
+                # (s292 mp1b) the box was saved while the launchers were written: put its values in now. In the same lock as
+                # "game done", so a Save either sees "done" (and writes the launcher itself) or is caught here
+                late = None
+                if self.friends_gen != fgen and self.launchers.get("multi"):     # (s292 review L4: False, never an exception, on a launcher that cannot be written; s293: none in the single-player download)
+                    late = gameside.set_multi_values(self.launchers["multi"], self.friends["peers"], self.friends["key"],
+                                                     name=self.friends.get("name", ""), port=self.friends.get("port", gameside.NET_PORT))
+                self.friends_pending = False
             self.add_log("[installer] %s in %.1f min, build id %s" % ("updated to %s" % VERSION if upd else "done",
                                                                      (self.t1 - self.t0) / 60, self.build_id))
+            if late is False:
+                self.add_log("[installer] Invite friends: " + gameside.FRIENDS_NOT_WRITTEN)
         except Exception as e:  # noqa: BLE001 - shown to the player
             with self.lock:
                 if not self._live(gen):
@@ -1005,6 +1075,99 @@ def add_desktop_shortcut(st):
     return {"ok": True}
 
 
+# (s293 twopkg) the single-player download answers every /api/friends call with this (its page has no Invite friends box)
+NO_MULTI = ("This is the single-player download of Legend of Kairi: it has no multiplayer. To play with friends, download the "
+            "multiplayer one (its name ends in -multiplayer) and install it over this folder.")
+
+
+def friends_view(st):
+    """(s292 mp1b, neon s304-7) GET /api/friends: what the box shows. The values of the installed Multiplayer launcher when it
+    has them (a hand edit counts), else the box's saved ones; this PC's own addresses + Tailscale name (cached 30 s)."""
+    if not getattr(st, "multiplayer", False):
+        return {"error": NO_MULTI}
+    with st.lock:
+        dest = st.dest()
+        fr = dict(st.friends, now=st.friends_now)
+    bat = os.path.join(dest, gameside.MULTI)
+    ms = gameside.multi_settings(dest, fr)
+    peers, key = ms["peers"], ms["key"]
+    t, mine = st.mine_cache
+    if mine is None or time.time() - t > 30:
+        mine = gameside.my_addresses()
+        st.mine_cache = (time.time(), mine)
+    def_name = (os.environ.get("USERNAME") or "").strip()[:gameside.NAME_MAX]
+    return {"peers": [] if peers == gameside.PLACEHOLDER else [p for p in peers.split(",") if p.strip()], "key": key,
+            "name": ms["name"], "default_name": def_name, "port": ms["port"], "default_port": gameside.NET_PORT,
+            "port_min": gameside.PORT_MIN, "port_max": gameside.PORT_MAX, "name_max": gameside.NAME_MAX,
+            "mine": mine, "launcher": bat if os.path.isfile(bat) else "", "max": gameside.MAX_FRIENDS,
+            "key_warn": gameside.KEY_WARN, "key_warn_text": gameside.KEY_WARN_TEXT, "key_min": gameside.KEY_MIN, "key_max": gameside.KEY_MAX, "version": VERSION}
+
+
+def friends_save(st, body):
+    """(s292 mp1b, neon s304-7) POST /api/friends {"text", "key", "name", "port"}: checked, kept in choices.json, and written
+    into the installed Multiplayer launcher's lines when there is one (never while the install / update runs: then the game
+    step puts it in). -> {"ok", "peers", "key", "name", "port", "written", "later", "note"} or {"error", "field"}."""
+    if not getattr(st, "multiplayer", False):     # (s293 twopkg) nothing is kept or written in the single-player download
+        return {"error": NO_MULTI}
+    text, key = str(body.get("text") or ""), str(body.get("key") or "")
+    name_raw = str(body.get("name") or "") if body.get("name") is not None else ""
+    port_raw = body.get("port")
+    if len(text) > 4000 or len(key) > 400 or len(name_raw) > 128:
+        field = "peers" if len(text) > 4000 else ("key" if len(key) > 400 else "name")
+        return {"error": "That is too long.", "field": field}
+    nm, nbad = gameside.check_name(name_raw)
+    if nbad:
+        return {"error": nbad, "field": "name"}
+    pt, pbad = gameside.check_port(port_raw)
+    if pbad:
+        return {"error": pbad, "field": "port"}
+    with st.lock:
+        _, mine = st.mine_cache
+    mine_ids = list((mine or {}).get("tailscale", [])) + list((mine or {}).get("lan", []))
+    ts_name = (mine or {}).get("ts_name") or ""
+    if ts_name:
+        mine_ids.append(ts_name)
+        short_ts = ts_name.split(".", 1)[0]
+        if short_ts and short_ts not in mine_ids:
+            mine_ids.append(short_ts)
+    peers, bad = gameside.parse_friends(text, mine_ids)
+    if bad:
+        return {"error": " ".join(bad), "field": "peers", "errors": bad}
+    k, kbad = gameside.check_key(key)
+    if kbad and (peers or key.strip()):
+        return {"error": kbad, "field": "key"}
+    with st.lock:
+        st.friends = {"peers": ",".join(peers), "key": k if not kbad else "", "name": nm, "port": pt}
+        st.friends_now, st.friends_gen = True, st.friends_gen + 1
+        busy = st.status in ("running", "verifying") and st.phase_state.get("game") != "done"   # (_run2 writes it then)
+        if busy:        # (s292 review L5) and when that run fails / is stopped, flush_friends puts it into the launcher
+            st.friends_pending = True
+        dest = st.dest()
+        fr = dict(st.friends)
+    try:
+        st.save_choices()
+    except OSError:
+        pass
+    written, note = "", ""
+    bat = os.path.join(dest, gameside.MULTI)
+    if not busy and os.path.isfile(bat):
+        ok, wnote = gameside.set_multi_values(bat, fr["peers"], fr["key"], name=fr["name"], port=fr["port"], detail=True)
+        if ok:
+            written = bat
+            note = wnote
+        elif gameside.multi_lines_there(bat):   # (s292 review L4) read-only / open elsewhere: said plainly
+            note = gameside.FRIENDS_NOT_WRITTEN
+        # (else an older release's launcher without the two lines: "later", the next install / update writes the new one)
+    if hasattr(st, "add_log"):     # never the addresses, name, or the key themselves
+        st.add_log("[installer] Invite friends: %d address(es), room key %s%s%s" % (
+            len(peers), "set" if fr["key"] else "not set",
+            ", port %d" % fr["port"] if fr["port"] != gameside.NET_PORT else "",
+            (", written into " + gameside.MULTI + (" (name/port at next install or update)" if note else ""))
+            if written else ", NOT written into " + gameside.MULTI if note else ""))
+    return {"ok": True, "peers": peers, "key": fr["key"], "name": fr["name"], "port": fr["port"],
+            "written": written, "later": not written and not note, "note": note, "warn": gameside.key_warning(fr["key"])}
+
+
 def make_handler(st, token):
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -1038,6 +1201,8 @@ def make_handler(st, token):
                 if u.path == "/api/state":
                     q = urllib.parse.parse_qs(u.query)
                     return self._send(200, st.snapshot(int(q.get("since", ["0"])[0])))
+                if u.path == "/api/friends":    # (s292 mp1b) the Invite friends box
+                    return self._send(200, friends_view(st))
                 return self._send(404, {"error": "no such api"})
             if u.path.startswith("/sfx/"):      # s184: only the 4 menu sounds, same token rule as /api/
                 if not self._tok_ok():
@@ -1125,6 +1290,10 @@ def make_handler(st, token):
                 return self._send(200, play_solo(st))
             if u == "/api/shortcut":    # (s185) the same rules: only when done, fixed paths, no request field is used
                 return self._send(200, add_desktop_shortcut(st))
+            if u == "/api/friends":     # (s292 mp1b) the Invite friends box: checked here, written only into the fixed launcher path
+                return self._send(200, friends_save(st, body if isinstance(body, dict) else {}))
+            if u == "/api/friends/key":
+                return self._send(200, {"error": NO_MULTI} if not st.multiplayer else {"key": gameside.make_room_key()})
             return self._send(404, {"error": "no such api"})
     return H
 

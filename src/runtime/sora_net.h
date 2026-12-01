@@ -24,10 +24,21 @@
 // (s207) THE SOLO BUILD: env SAVAGEWIND_SORA_SOLO=1 (melty-setup/play.py, COOP = False) = no co-op at all in this copy:
 // Melty's room is never asked, no UDP socket is ever opened (net_set_on refuses: also "set net 1", a pin list, Sora mode
 // coming back), so no peers, no SNAPs, no enemy sync. Unset / 0 = everything as before.
+// (s292 mpcore) THE UDP PATH AS A ROOM (GitHub releases; sora_net_udp.h): env SAVAGEWIND_SORA_NET_KEY=<passphrase> REQUIRED
+// (no key = nobody joins; every packet framed + SipHash-tagged; no LAN broadcast with a key), SAVAGEWIND_SORA_NET_RELEASE
+// (else manifest.json's "version"); live "net key <passphrase>", set netrel / netrellog / udproom. Melty rooms: unchanged.
 #pragma once
 #include "sora_net_sock.h"
+#include "sora_net_dns.h"  // (s306 dns: peer host names looked up off the game thread; the glue is net_dns_* above net_pin_list)
 #include "sora_net_peer.h"
 #include "sora_net_note.h"  // (s209: Melty's lab notes, HELLO + FRAME: the counts and the HELLO's version)
+// (s292 mpcore) the room's story / time for sora_clock.h's binding: Melty's room or the UDP room (sora_net_udp.h)
+static double nroom_now_ms(void);
+static int nroom_story_ready(void);
+static int nroom_story_leader(void);
+static int nroom_story_set(const char *k, const void *v, int n);
+static int nroom_story_clear(const char *p);
+static int nroom_story_get(const char *k, void *b, int cap);
 #include "sora_clock.h"
 
 #define NET_SNAP_MS 50      // 20 Hz
@@ -76,7 +87,7 @@ static struct {
     bool wet, dead, downed;                                   // set by the frame body (ghost / Game Over; s289 revive: DOWNED, sora_revive.h rv_tick)
     struct { uint32_t sent, recv, bad, stale, other, echo, ev_sent, ev_fresh, ev_played, lost_out, lost_in, err;
         uint32_t mv_sent, mv_skip, anc_ev[4], anc_ev_in[4], anc_mv_in[4], anc_guess;
-        uint32_t melty_wait; } st;  // (s187: melty_wait = packets not sent because the room was not connected yet)  // (slice 3: moves sent / skipped as unchanged, fx events by anchor, received moves by anchor, party anchors played at Sora; mp4: lost_out = our queue full, lost_in = a peer's inq full)
+        uint32_t melty_wait, learn_pub; } st;  // (s187: melty_wait = packets not sent because the room was not connected yet)  // (slice 3: moves sent / skipped as unchanged, fx events by anchor, received moves by anchor, party anchors played at Sora; mp4: lost_out = our queue full, lost_in = a peer's inq full)
 } NET;
 
 static void avatar_diag(void);     // (sora_net_avatar.h: "net diag" logs the avatar too)
@@ -99,9 +110,21 @@ static void np_unload(void);  // (sora_mod_unload)
 
 #define NETP(k) (NET.slot[k].p)
 
+// (s292 mpsec) Tailscale (100.64.0.0/10), a home network (10/8, 172.16/12, 192.168/16, 169.254/16) or this PC (127/8): with a
+// room key a friend's HELLO list is learned only from these (a public address in it would make our game send to a server
+// of his choosing on the internet: our home IP to him); a pin (PEERS) is never checked
+static bool net_addr_private(uint32_t ip_be) {
+    const uint8_t *o = (const uint8_t *)&ip_be;
+    return o[0] == 10 || o[0] == 127 || (o[0] == 100 && (o[1] & 0xc0) == 64) || (o[0] == 172 && (o[1] & 0xf0) == 16) ||
+           (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254);
+}
+// an address for the LOG (every caller is a log line). (s292 mpsec2, review L1) a private / Tailscale / this-PC address as it
+// is, 0.0.0.0 / broadcast / multicast too (nobody's); any other (an internet address: a home IP) as "203.0.x.x", so a log
+// posted by hand does not carry a friend's home address (the bug-report zip scrubs IPv4 on top: gameside.py)
 static const char *net_ip_txt(uint32_t ip_be, char out[16]) {
     const uint8_t *q = (const uint8_t *)&ip_be;
-    snprintf(out, 16, "%u.%u.%u.%u", q[0], q[1], q[2], q[3]);
+    if (net_addr_private(ip_be) || ip_be == 0 || ip_be == 0xFFFFFFFFu || (q[0] >= 224 && q[0] <= 239)) snprintf(out, 16, "%u.%u.%u.%u", q[0], q[1], q[2], q[3]);
+    else snprintf(out, 16, "%u.%u.x.x", q[0], q[1]);
     return out;
 }
 
@@ -125,13 +148,15 @@ static uint8_t net_roll_free(uint8_t avoid) {
     return id;
 }
 
-static void net_name_set(const char *s) {
-    size_t n = 0;
-    while (s && s[n] && n < NET_NAME_MAX) NET.name[n] = s[n], n++;
-    NET.name[n] = 0;
-    if (!n) strcpy(NET.name, "Sora");
+static void net_name_set(const char *s) {  // (s292 mpsec2 L7: cut on a whole UTF-8 character, as the receiver reads it)
+    if (!net_name_clean(NET.name, NET_NAME_MAX + 1, (const uint8_t *)s, s ? (int)strlen(s) : 0)) strcpy(NET.name, "Sora");
 }
 
+// (s292 mpcore) the UDP path's frames: room key, reliable layer, release id (sora_net_udp.h, included after net_send_all)
+static int nudp_send(uint32_t ip, uint16_t port, const uint8_t *buf, int n);
+static int nudp_recv(uint8_t *buf, int cap, uint32_t *ip, uint16_t *port, uint64_t now);
+static void nudp_forget(uint32_t ip, uint16_t port);
+static void nudp_forget_slot(int k);  // (s293 mpsec6 N5)
 static void net_send_to(uint32_t ip, uint16_t port, const uint8_t *buf, int n) {
     if (n <= 0) return;
     if (NET.melty) {  // (s187: one room player; the callers that mean "everyone" use net_send_all)
@@ -141,7 +166,7 @@ static void net_send_to(uint32_t ip, uint16_t port, const uint8_t *buf, int n) {
         else NET.st.err++;
         return;
     }
-    if (nsock_send(&NET.sock, ip, port, buf, n) == n) NET.st.sent++;
+    if (nudp_send(ip, port, buf, n) == n) NET.st.sent++;  // (s292: framed + tagged with the room key; no key = not sent, counted)
     else NET.st.err++;
 }
 
@@ -150,10 +175,19 @@ static int net_tg_find(uint32_t ip, uint16_t port) {
     for (int i = 0; i < NET.ntg; i++) if (NET.tg[i].ip == ip && NET.tg[i].port == port) return i;
     return -1;
 }
+// (s306 dns) the peer names of `set netdns 1` (sora_net_dns.h; empty with the key off = everything below exactly as before)
+#ifdef SORA_NO_UDPNET
+static int g_net_dns;     // (no UDP multiplayer in this build: nothing to look up)
+#else
+static int g_net_dns = 1; // default 1 since s310 (lab T1.2 MagicDNS PASS; s307 review FIX 1+2 in). live "set netdns 0|1" / env SAVAGEWIND_SORA_NET_DNS=1 at start; 0 = the one-shot lookup at the pin, as before
+#endif
+static int g_net_dnslog;  // live "set netdnslog 0|1": a line for every lookup (the first failure and every new address are always said)
+static NdnsTab NDT;
+static NdnsWork g_ndw = {.lk = SRWLOCK_INIT};
 static int net_npins(void) {
     int c = 0;
     for (int i = 0; i < NET.ntg; i++) c += NET.tg[i].pinned;
-    return c;
+    return c + ndns_unpinned(&NDT);  // (s306 dns: a name not resolved yet is a pin too: no LAN discovery, UDP on at start, cap-1 exclusive)
 }
 static void net_tg_del(int i) { memmove(NET.tg + i, NET.tg + i + 1, sizeof NET.tg[0] * (size_t)(NET.ntg - i - 1)), NET.ntg--; }
 static int net_slot_at(uint32_t ip, uint16_t port) {  // the used slot of exactly this address, -1 none
@@ -204,6 +238,13 @@ static void net_send_all(const NetAddr *d, int nd, const uint8_t *buf, int n) {
     }
     for (int i = 0; i < nd; i++) net_send_to(d[i].ip, d[i].port, buf, n);
 }
+#ifdef SORA_NO_UDPNET
+#include "sora_net_udp_off.h"  // (s292 crypt: a package without the UDP multiplayer: stubs; Melty rooms as before)
+#else
+#include "sora_net_udp.h"  // (s292 mpcore: the UDP path as a room: room key, reliable layer, story + leader, release id; needs NET, net_slot_at, net_send_to)
+#endif
+#include "sora_evlog.h"  // (neon W3: machine-readable EV log lines behind "set evlog 0|1", default 0)
+#include "sora_net_roomnote.h"  // (s292 udpfollow: `set netkeepalive 1` + the "joined / left the room" HUD notes; needs NET, nudp_hud)
 #include "sora_net_area.h"  // (s191, Melty spec 4.1: NET_AREA, who is on which map; needs NET, net_dests, net_send_all)
 #include "sora_net_gear.h"  // (s289 netgear: NET_GEAR, the BotW weapon in each Sora's hand, `set netgear 1`; default ON since s290; needs the same)
 #include "sora_net_shots.h"  // (s289 shots: NET_SHOTS / NET_RUNES, a friend's arrows, bombs, thrown weapon and runes, `set netshots 1` / `set netrunes 1`; both default ON since s290)
@@ -229,10 +270,16 @@ static void net_send_all(const NetAddr *d, int nd, const uint8_t *buf, int n) {
 #include "sora_net_flip.h"  // (s290 flip: netobjs / roomnoauto / netgear / netshots / netrunes default ON: their exe check said once when a Melty room is up)
 
 static inline uint8_t net_oct0(uint32_t ip_be) { return *(const uint8_t *)&ip_be; }
-// an address worth HELLOing from a list sent by `from_ip`: not 0.x, 255.255.255.255, multicast 224-239.x, port 0; 127.x only from a 127.x sender
+// an address worth HELLOing from a list sent by `from_ip`: not 0.x, 255.255.255.255, multicast 224-239.x, port 0; 127.x only from a 127.x sender.
+// (s292 mpsec2, review L3) also not x.x.x.255 (a subnet's broadcast: the socket has broadcast on, so every device of that
+// network would get our HELLO; the real mask is not known here: .255 ends the common /24 and every wider one), not 169.254/16
+// (link-local: no game copy is reached there; 169.254.169.254 is a cloud metadata service), not a port below 1024 (a
+// system service: DNS 53...; the game's own is 7790). A pin (PEERS) is never checked.
 static bool net_addr_learnable(uint32_t ip, uint16_t port, uint32_t from_ip) {
     uint8_t o = net_oct0(ip);
+    const uint8_t *q = (const uint8_t *)&ip;
     if (!port || o == 0 || ip == 0xFFFFFFFFu || (o >= 224 && o <= 239)) return false;
+    if (q[3] == 255 || (q[0] == 169 && q[1] == 254) || port < 1024) return false;
     if (o == 127 && net_oct0(from_ip) != 127) return false;
     return true;
 }
@@ -244,6 +291,15 @@ static int net_alias_find(uint32_t ip, uint16_t port) {
     for (int i = 0; i < NET.nalias && i < 12; i++) if (NET.alias[i].ip == ip && NET.alias[i].port == port) return i;
     return -1;
 }
+static int net_alias_player(uint32_t ip, uint16_t port) {  // (s292 review M1, sora_net_udp.h) -2 = no alias, -1 = our own address, else his player id
+    int i = net_alias_find(ip, port);
+    return i < 0 ? -2 : NET.alias[i].player;
+}
+// (s292 mpsec2, sora_net_udp.h) an address we chose: a pin / learned target, or a 2nd address of a live player (its entry is
+// never evicted by a stranger's)
+static bool nudp_wanted(uint32_t ip, uint16_t port) { return net_tg_find(ip, port) >= 0 || net_alias_player(ip, port) >= 0; }
+// (s292 mpsec2 H1, sora_net_udp.h nudp_answer) the answer to a HELLO that has not heard us: our HELLO with NO peer list
+static int nudp_pack_answer(uint8_t *b, int cap) { return net_pack_hello_peers(NET.me, ++NET.seq, NET.name, NULL, 0, b, cap); }
 static void net_alias_add(uint32_t ip, uint16_t port, int player) {  // player -1 = our own address
     int i = net_alias_find(ip, port);
     if (i < 0) i = NET.nalias++ % 12;
@@ -283,7 +339,7 @@ static void net_send_hellos(void) {
     int n = net_dests(d, true);
     for (int i = 0; i < n; i++) net_send_to(d[i].ip, d[i].port, b, net_pack_hello_for(&d[i], b, sizeof b));
     // LAN discovery: only without pins, while a slot is free (every round: 1 s while alone, 5 s once someone is here)
-    if (net_npins() == 0 && netslot_count(NET.slot, NET_MAX_PEERS) < NET_MAX_PEERS)
+    if (net_npins() == 0 && netslot_count(NET.slot, NET_MAX_PEERS) < NET_MAX_PEERS && (NET.melty || !nudp_keyed()))  // (s292: never with a room key; Melty as before)
         net_send_to(0xFFFFFFFFu, NET.port, b, net_pack_hello_for(NULL, b, sizeof b));
 }
 
@@ -304,14 +360,21 @@ static void net_slot_drop(int k) {
         if (r->h1 && fx_mine(r->h1 - 1, r->gen)) sora_fx_kill(r->h1 - 1);
         r->h1 = 0;
     }
+    for (int i = 0; i < NET_BFX_N; i++) {  // (s299 L2: his shot booms' copies)
+        NetRemoteFx *r = &s->bfx[i];
+        if (r->h1 && fx_mine(r->h1 - 1, r->gen)) sora_fx_kill(r->h1 - 1);
+        r->h1 = 0;
+    }
     s->ninq = 0;
 }
 // leave: BYE / 10 s quiet / net off. The slot's avatar, party, plate, ribbon, fx copies and inq go; the slot is free again.
 static void net_slot_free(int k) {
+    if (NET.slot[k].used) no_feet_clear(NET.slot[k].p.player);  // (neon F3: clear even after 10 s timeout reset p.st)
     if (NET.slot[k].used && NET.slot[k].p.st != PEER_NONE) net_alias_drop_player(NET.slot[k].p.player);
     net_slot_drop(k);
     avatar_slot_off(k);
     net_party_slot_off(k);
+    if (NET.slot[k].used) nudp_forget_slot(k);  // (s292: his reliable state goes too; s293 mpsec6 N5: a NEW copy's key at that address stays)
     memset(&NET.slot[k], 0, sizeof NET.slot[k]);
 }
 static void net_slots_free_all(void) { for (int k = 0; k < NET_MAX_PEERS; k++) net_slot_free(k); }
@@ -332,6 +395,13 @@ static void net_set_on(bool on) {
         }
         if (!NET.port) NET.port = NET_PORT;
         if (!NET.name[0]) net_name_set(NULL);
+#ifdef SORA_NO_UDPNET
+        if (!NET.melty) {  // (s292 crypt: built with -DSORA_NO_UDPNET: no UDP multiplayer at all)
+            static bool said;
+            if (!said) said = true, LOG("[net] this build has no UDP multiplayer (SORA_NO_UDPNET): net stays off outside a Melty room\n");
+            return;
+        }
+#endif
         if (!NET.melty && !nsock_open(&NET.sock, NET.port, true)) {  // (s187: in a Melty room there is no socket and no port)
             if (!NET.fail_logged)
                 LOG("[net] socket open failed on UDP port %u: net stays off (another copy on this PC? its port is exclusive:"
@@ -353,11 +423,14 @@ static void net_set_on(bool on) {
         net_kills_reset(GetTickCount64());  // (s196: asks / answers of an earlier session go; the kill list stays)
         net_loot_reset(GetTickCount64());  // (s289 loot: a fresh gid counter, no list)
         net_world_reset(GetTickCount64());  // (s290 networld: no friends' sets; the list + our own flags stay)
+        if (!NET.melty) nudp_session(true);  // (s292: fresh reliable sessions, an empty room story)
         for (int i = 0; i < NET.ntg; i++) if (!NET.tg[i].pinned) net_tg_del(i--);  // (learned addresses are stale)
         NET.nalias = 0, NET.learn_hello_at = 0;
         if (NET.melty) LOG("[net] on: Melty Net room (no UDP port), player %u, name \"%s\", up to %d peers%s\n", NET.me, NET.name, NET_MAX_PEERS, g_net_loop ? ", loopback" : "");
-        else LOG("[net] on: UDP port %u, player %u, name \"%s\", %d pin(s)%s, up to %d peers%s\n", NET.port, NET.me, NET.name,
-            net_npins(), net_npins() ? "" : " (discovery)", NET_MAX_PEERS, g_net_loop ? ", loopback" : "");
+        else LOG("[net] on: UDP port %u, player %u, name \"%s\", %d pin(s)%s, up to %d peers%s%s\n", NET.port, NET.me, NET.name,
+            net_npins(), net_npins() ? "" : " (discovery)", NET_MAX_PEERS, g_net_loop ? ", loopback" : "",
+            g_nsock_lo_only ? ", bound to 127.0.0.1 only (SAVAGEWIND_SORA_NET_BIND: lab)" : "");
+        if (!NET.melty) nudp_on_log();  // (s292: the room key line; no key = joins nobody, said on the HUD too)
         net_kills_on_log();  // (s197: killsync default 1 = one line per net on)
     } else {
         net_send_bye_all();
@@ -368,6 +441,9 @@ static void net_set_on(bool on) {
         net_react_clear();  // (s194)
         net_kills_stop_asks();  // (s196)
         net_esync_stop();  // (s168: every enemy brain we stopped runs again)
+        if (!NET.melty) nudp_session(false);  // (s292)
+        nrn_session_end();  // (neon s304-5)
+        if (NDT.nn) ndw_cancel(&g_ndw), ndns_unbusy_all(&NDT, GetTickCount64());  // (s306 dns: no lookup answer waits while net is off)
         if (NET.melty) LOG("[net] off: still in the Melty room, sending nothing (sent %u, recv %u)\n", NET.st.sent, NET.st.recv);
         else LOG("[net] off: BYE sent, socket closed (sent %u, recv %u)\n", NET.st.sent, NET.st.recv);
     }
@@ -396,21 +472,173 @@ static void net_sora_off(void) {
     net_objs_frame(false, NULL, now);
 }
 
-// "ip[:port],ip[:port],..." -> pins (port default NET_PORT)
+// ---- (s306 dns) peer names looked up in the background (sora_net_dns.h top: why, timers, shutdown) ----
+// Key off (default): nothing here runs; a name is resolved once in net_pin_list on the game thread, as before.
+// Key on: net_pin_list keeps a host name in NDT (it counts as a pin at once); net_dns_pump (net_tick, on the HELLO timer)
+// hands due names to the worker and turns finished answers into pins. An IPv4 literal never comes here (no DNS, as before).
+// Log rule (s305 F2): a typed name is only ever shown as its first letter + length.
+static const char *net_dns_mask(const char *h, char out[40]) {
+    snprintf(out, 40, "\"%c...\" (%u letters)", h[0] >= 0x20 && h[0] < 0x7f ? h[0] : '?', (unsigned)strlen(h));
+    return out;
+}
+static bool net_dns_resolve_(const char *host, uint32_t *ip_be) { return nsock_resolve_host_(host, ip_be); }  // (the worker's lookup)
+// name i's address becomes a pin (false = the pin list is full: tried again on its next answer)
+static bool net_dns_pin(int i, uint64_t now) {
+    NdnsName *n = &NDT.n[i];
+    int tg = net_tg_find(n->ip, n->port);
+    bool own = tg < 0 || !NET.tg[tg].pinned;  // (a typed address pin of the same place stays the typed one's)
+    n->pinned = true;  // (first: from here it counts as a tg pin, not as a name, in net_tg_add's limit)
+    if (!net_tg_add(n->ip, n->port, true, now)) { n->pinned = false; return false; }
+    n->owned = own;
+    return true;
+}
+static void net_dns_unpin(NdnsName *n) {
+    int tg = n->pinned && n->owned ? net_tg_find(n->ip, n->port) : -1;
+    if (tg >= 0 && NET.tg[tg].pinned) net_tg_del(tg);
+    n->pinned = n->owned = false;
+}
+static void net_dns_apply(int i, bool ok, uint32_t ip, uint64_t now) {
+    NdnsName *n = &NDT.n[i];
+    char m[40], t[16], t2[16];
+    uint32_t old = 0;
+    int ev = ndns_result(&NDT, i, ok, ip, now, &old);
+    net_dns_mask(n->host, m);
+    if (ev == NDNS_EV_FAIL) {
+        if (n->fails == 1 || g_net_dnslog)
+            LOG("[net] peer name %s:%u not found%s (try %u; Tailscale off or not signed in?): next try in %u s, in the background%s\n", m, n->port,
+                n->fails > 1 ? " again" : "", n->tries, (unsigned)((n->next_at - now) / 1000), n->ip ? ", keeps its last address" : "");
+        return;
+    }
+    if (ev == NDNS_EV_MOVED) {
+        bool was_pinned = n->pinned;
+        uint32_t nip = n->ip;
+        n->ip = old, net_dns_unpin(n), n->ip = nip;  // (the old address's pin goes; its slot times out as any quiet peer)
+        LOG("[net] peer name %s:%u moved: %s -> %s%s\n", m, n->port, net_ip_txt(old, t2), net_ip_txt(n->ip, t), was_pinned ? "" : " (it had no pin yet)");
+    }
+    if (n->pinned && net_tg_find(n->ip, n->port) < 0) n->pinned = n->owned = false;  // (s307 review F2: its pin went with another name's move)
+    if (!n->pinned) {
+        if (net_dns_pin(i, now)) {
+            if (ev != NDNS_EV_MOVED) LOG("[net] peer pinned to %s -> %s:%u (looked up in the background, try %u)\n", m, net_ip_txt(n->ip, t), n->port, n->tries);
+        } else LOG("[net] peer name %s -> %s:%u: the pin list is full (%d)\n", m, net_ip_txt(n->ip, t), n->port, NET_MAX_PEERS);
+    } else if (g_net_dnslog) LOG("[net] peer name %s:%u still %s (next look in %u min)\n", m, n->port, net_ip_txt(n->ip, t), (unsigned)(NDNS_REFRESH_MS / 60000));
+}
+// a host-name entry of net_pin_list with the key on. 1 = kept (or already there), 0 = not a host name (the caller's path as
+// before: it is no address, and is said so without any lookup), -1 = refused (said)
+static int net_dns_add(const char *item, uint64_t now) {
+#ifdef SORA_NO_UDPNET
+    (void)item, (void)now;
+    return 0;
+#else
+    char h[NDNS_HOST_MAX + 1], m[40];
+    uint16_t port = 0;
+    uint32_t lit;
+    if (!nsock_split_addr(item, h, sizeof h, &port) || nsock_parse_ip(h, &lit) || !nsock_host_ok(h)) return 0;
+    if (!port) port = NET_PORT;
+    if (ndns_find(&NDT, h, port) >= 0) return 1;
+    net_dns_mask(h, m);
+    if (net_npins() >= NET_MAX_PEERS || ndns_add(&NDT, h, port, now) < 0) {
+        LOG("[net] peer name %s:%u: the pin list is full (%d)\n", m, port, NET_MAX_PEERS);
+        return -1;
+    }
+    if (!g_ndw.fn) g_ndw.fn = net_dns_resolve_;  // (set here, not in the initialiser: a test that never adds a name never links getaddrinfo)
+    LOG("[net] peer name %s:%u pinned: looked up in the background (netdns), tried again until it answers\n", m, port);
+    NET.next_hello = 0;  // (the first lookup goes out on this tick's HELLO round)
+    return 1;
+#endif
+}
+// net_tick, on the HELLO timer, before the HELLOs: finished answers first (a new pin gets this round's HELLO), then due names out
+static void net_dns_pump(uint64_t now) {
+    if (!NDT.nn || NET.melty) return;
+    for (int i = 0; i < NDT.nn; i++) {
+        bool ok = false;
+        uint32_t ip = 0;
+        if (NDT.n[i].busy && ndw_take(&g_ndw, i, NDT.gen, &ok, &ip)) net_dns_apply(i, ok, ip, now);
+    }
+    bool sent = false;
+    for (int i = 0; i < NDT.nn; i++)
+        if (ndns_due(&NDT, i, now) && ndw_submit(&g_ndw, i, NDT.gen, NDT.n[i].host)) {
+            ndns_mark_busy(&NDT, i, now), sent = true;
+            if (g_net_dnslog) { char m[40]; LOG("[net] peer name %s:%u: lookup %u out (background)\n", net_dns_mask(NDT.n[i].host, m), NDT.n[i].port, NDT.n[i].tries); }
+        }
+    bool busy = false;  // (s307 review F1: a failed CreateThread leaves the job QUEUED + the name busy: keep kicking)
+    for (int i = 0; i < NDT.nn && !busy; i++) busy = NDT.n[i].busy;
+    if (sent || busy || g_ndw.th) ndw_kick(&g_ndw);  // (also reaps an ended worker)
+}
+static void net_dns_lost(uint32_t ip, uint16_t port, uint64_t now) {  // (net_tick: a peer timed out)
+    if (NDT.nn && ndns_lost(&NDT, ip, port, now) && g_net_dnslog) LOG("[net] peer timed out: its name is looked up again\n");
+}
+static void net_dns_clear(void) { ndns_clear(&NDT), ndw_cancel(&g_ndw); }  // (the pins those names made: the caller's)
+static bool net_dns_live_set(const char *key, int v) {
+    if (!strcmp(key, "netdnslog")) {
+        if (g_net_dnslog == (v != 0)) return true;
+        g_net_dnslog = v != 0;
+        LOG("[net] netdnslog %s\n", g_net_dnslog ? "on: a line for every peer-name lookup" : "off");
+        return true;
+    }
+    if (strcmp(key, "netdns")) return false;
+#ifdef SORA_NO_UDPNET
+    if (v) LOG("[net] netdns: this build has no UDP multiplayer (SORA_NO_UDPNET): nothing to look up\n");
+#else
+    if (g_net_dns == (v != 0)) return true;
+    g_net_dns = v != 0;
+    if (!g_net_dns) {  // (back to the one-shot lookup: the names not resolved yet go; resolved ones stay as ordinary pins)
+        int drop = ndns_unpinned(&NDT);
+        net_dns_clear();
+        LOG("[net] netdns off: peer names are looked up once when pinned, on the game thread (as before)%s\n", drop ? "; the names not found yet were dropped" : "");
+    } else LOG("[net] netdns on: peer names (PEERS / net peer) are looked up in the background, tried again every 5-30 s until they answer\n");
+#endif
+    return true;
+}
+static void net_dns_table_log(void) {
+    char m[40], t[16];
+    uint64_t now = GetTickCount64();
+    for (int i = 0; i < NDT.nn; i++) {
+        const NdnsName *n = &NDT.n[i];
+        if (n->pinned) LOG("[net]   name    %s:%u -> %s, %u lookup(s), next in %lld s\n", net_dns_mask(n->host, m), n->port, net_ip_txt(n->ip, t), n->tries, (long long)(n->next_at > now ? (n->next_at - now) / 1000 : 0));
+        else LOG("[net]   name    %s:%u %s, %u lookup(s), %u failed in a row, next in %lld s\n", net_dns_mask(n->host, m), n->port, n->busy ? "looking up" : "not found yet", n->tries, n->fails, (long long)(n->next_at > now ? (n->next_at - now) / 1000 : 0));
+    }
+    if (NDT.nn) LOG("[net]   (netdns %s: %u worker(s) started, %u start failure(s))\n", g_net_dns ? "on" : "off", g_ndw.threads, g_ndw.create_fail);
+}
+// sora_mod_unload: this DLL copy is going (sora_net_dns.h ndw_shutdown)
+static void net_dns_unload(void) {
+    if (ndw_shutdown(&g_ndw, 1000)) LOG("[net] a peer-name lookup was still running at unload: this copy of the mod stays in memory until it ends\n");
+}
+
+// "ip[:port],ip[:port],..." or MagicDNS "host[:port],..." -> pins (port default NET_PORT; resolved once here, never per-frame)
+// (s306 dns) `set netdns 1`: a host name is kept and looked up in the background instead (net_dns_add); literals as before
 static int net_pin_list(const char *txt, uint64_t now) {
     int added = 0;
-    char item[48];
+    char item[264];
     while (txt && *txt) {
         size_t n = 0;
-        while (*txt == ',' || *txt == ' ') txt++;
+        while (*txt == ',' || *txt == ' ' || *txt == '\t') txt++;
         while (txt[n] && txt[n] != ',' && n < sizeof item - 1) item[n] = txt[n], n++;
-        item[n] = 0, txt += n;
+        bool trunc = txt[n] && txt[n] != ',';
+        while (*txt && *txt != ',') txt++;
+        while (n && (item[n - 1] == ' ' || item[n - 1] == '\t' || item[n - 1] == '\r' || item[n - 1] == '\n')) n--;
+        item[n] = 0;
         if (!n) continue;
         uint32_t ip; uint16_t port;
-        char t[16];
-        if (!nsock_parse_addr(item, &ip, &port)) LOG("[net] pin \"%s\": not an IPv4 address[:port]\n", item);
-        else if (!net_tg_add(ip, port ? port : NET_PORT, true, now)) LOG("[net] pin %s: the pin list is full (%d)\n", item, NET_MAX_PEERS);
-        else added++, LOG("[net] peer pinned to %s:%u\n", net_ip_txt(ip, t), port ? port : NET_PORT);
+        char t[16], host[256];
+        size_t hn = 0;
+        while (item[hn] && item[hn] != ':' && hn < sizeof host - 1) host[hn] = item[hn], hn++;
+        host[hn] = 0;
+        uint32_t lit_ip;
+        bool was_host = !nsock_parse_ip(host, &lit_ip);
+        if (g_net_dns && was_host && !trunc) {  // (s306 dns: never a lookup here; key off = this line does nothing)
+            int r = net_dns_add(item, now);
+            if (r) { added += r > 0; continue; }
+        }
+        // (s292 mpsec3, re-review N5) both lines masked as every other address line (net_ip_txt): a typed entry that is no
+        // address shows only its length and first letter (it may be a host name or an address mistyped)
+        if (trunc || !nsock_parse_addr(item, &ip, &port)) LOG("[net] pin \"%c...\" (%u letters): not an IPv4 address or host[:port]\n", item[0] >= 0x20 && item[0] < 0x7f ? item[0] : '?', (unsigned)n);
+        else if (!net_tg_add(ip, port ? port : NET_PORT, true, now)) LOG("[net] pin %s:%u: the pin list is full (%d)\n", net_ip_txt(ip, t), port ? port : NET_PORT, NET_MAX_PEERS);
+        else {
+            added++;
+            // (s305 review305 F2) the typed host name masked like the pin failure line (a friend's device name in bug reports)
+            if (was_host) LOG("[net] peer pinned to \"%c...\" (%u letters) -> %s:%u\n", host[0] >= 0x20 && host[0] < 0x7f ? host[0] : '?', (unsigned)hn, net_ip_txt(ip, t), port ? port : NET_PORT);
+            else LOG("[net] peer pinned to %s:%u\n", net_ip_txt(ip, t), port ? port : NET_PORT);
+        }
     }
     return added;
 }
@@ -455,10 +683,20 @@ static void net_init_from_env(void) {
     const char *pe = getenv("SAVAGEWIND_SORA_NET_PORT");  // (mp2 review: a 2nd copy on one PC, the port is exclusive)
     if (pe && atoi(pe) >= 1024 && atoi(pe) <= 65535) NET.port = (uint16_t)atoi(pe);
     net_name_set(getenv("SAVAGEWIND_SORA_NET_NAME"));
+    {   // (s292 udplab) lab only: two copies on one PC without a firewall prompt (sora_net_sock.h g_nsock_lo_only); unset = as before
+        const char *be = getenv("SAVAGEWIND_SORA_NET_BIND");
+        g_nsock_lo_only = be && !strcmp(be, "127.0.0.1");
+    }
     if (net_solo()) {  // (s207: no Melty room, no pins, no UDP)
         g_net_solo_said = true;
         LOG("[net] solo build: co-op is off (SAVAGEWIND_SORA_SOLO=1: no Melty room, no UDP port, no peers)\n");
         return;
+    }
+    {   // (s306 dns) start-time switch for `set netdns 1` (the live file is read too late for the PEERS list; also
+        // before Melty: its drop fallback reads PEERS again). Default ON since s310; =0 is the off switch (s310 release
+        // review FIX 2), =1 on; unset = the compiled default
+        const char *de = getenv("SAVAGEWIND_SORA_NET_DNS");
+        if (de) net_dns_live_set("netdns", atoi(de) == 1);
     }
     const char *on = getenv("SAVAGEWIND_SORA_NET");
     bool melty_failed = false;  // (s189 review S2)
@@ -532,17 +770,18 @@ static void net_rfx_free(NetRemoteFx *r) {
 #define NET_RFX_MAX 8
 static void net_rfx_room(void) {
     for (;;) {
-        int live = 0, old = -1, oldk = 0;
+        int live = 0;
+        NetRemoteFx *old = NULL;
         for (int k = 0; k < NET_MAX_PEERS; k++)
-            for (int i = 0; i < NET_RFX_N; i++) {
-                NetRemoteFx *r = &NET.slot[k].rfx[i];
+            for (int i = 0; i < NET_RFX_N + NET_BFX_N; i++) {  // (s299 L2: his shot booms' copies count too)
+                NetRemoteFx *r = i < NET_RFX_N ? &NET.slot[k].rfx[i] : &NET.slot[k].bfx[i - NET_RFX_N];
                 if (!r->h1) continue;
                 if (!fx_mine(r->h1 - 1, r->gen) || !sora_fx_alive(r->h1 - 1)) { r->h1 = 0; continue; }
                 live++;
-                if (old < 0 || (int32_t)(r->born - NET.slot[oldk].rfx[old].born) < 0) old = i, oldk = k;
+                if (!old || (int32_t)(r->born - old->born) < 0) old = r;
             }
         if (live < NET_RFX_MAX) return;
-        net_rfx_free(&NET.slot[oldk].rfx[old]);
+        net_rfx_free(old);
     }
 }
 
@@ -551,6 +790,7 @@ static void net_take_snap_events(int k, const NetSnap *s, uint64_t now) {
     NetEvent got[NET_MAX_EVENTS];
     int n = peer_take_events(&sl->p, s, got);
     for (int i = 0; i < n; i++) {
+        if (!net_ev_budget_take(&sl->evb, now)) { sl->st.ev_over++; continue; }  // (s298 S3 + S6: past his budget: dropped)
         if (sl->ninq == NET_INQ) memmove(sl->inq, sl->inq + 1, sizeof sl->inq[0] * (NET_INQ - 1)), sl->ninq--, sl->st.lost_in++, NET.st.lost_in++;
         sl->inq[sl->ninq].ev = got[i], sl->inq[sl->ninq].at = now, sl->ninq++;
         sl->st.ev_fresh++, NET.st.ev_fresh++;
@@ -588,6 +828,7 @@ static int net_slot_join(uint32_t ip, uint16_t port, int player, const char *nam
         }
         return -1;
     }
+    no_feet_clear((uint8_t)player);  // (neon F3)
     int tg = net_tg_find(ip, port);
     if (tg >= 0 && !NET.tg[tg].pinned) net_tg_del(tg);  // (the slot covers a learned address)
     if (NET.melty) LOG("[net] peer %d joined: %s (Melty room peer %u)\n", k + 1, name[0] ? name : "(no name)", (unsigned)nmelty_peer(ip));
@@ -696,6 +937,13 @@ static void net_learn(const NetAddr *a, uint32_t from_ip, uint16_t from_port, ui
     if (netslot_count(NET.slot, NET_MAX_PEERS) >= NET_MAX_PEERS) return;
     if ((a->ip == from_ip && a->port == from_port) || net_slot_at(a->ip, a->port) >= 0 || net_tg_find(a->ip, a->port) >= 0) return;
     if (net_alias_find(a->ip, a->port) >= 0 || !net_addr_learnable(a->ip, a->port, from_ip)) return;  // (mp4 review: our own address / an alias / unusable)
+    if (!NET.melty && !NUDP_RAW() && nudp_keyed() && !net_addr_private(a->ip)) {  // (s292 mpsec: a friend's list never makes us send to the internet)
+        if (!NET.st.learn_pub++) {
+            char t[16];
+            LOG("[net] a friend's HELLO lists %s:%u, not a Tailscale / home network address: not learned (put it in PEERS to play with it)\n", net_ip_txt(a->ip, t), a->port);
+        }
+        return;
+    }
     if (net_tg_add(a->ip, a->port, false, now)) {
         char t[16];
         LOG("[net] learned peer address %s:%u (from a HELLO list)\n", net_ip_txt(a->ip, t), a->port);
@@ -705,14 +953,14 @@ static void net_learn(const NetAddr *a, uint32_t from_ip, uint16_t from_port, ui
 
 static void net_recv_all(uint64_t now) {
     uint8_t buf[NET_PKT_MAX + 64];
-    for (int i = 0; i < (NET.melty ? 512 : 64); i++) {  // (s188: a room hands over a stall's backlog at once: read it all, old ones are skipped by seq)
+    for (int i = 0; i < (NET.melty ? 512 : NUDP_RAW() ? 64 : 256); i++) {  // (s292: a reliable burst comes in order at once)  // (s188: a room hands over a stall's backlog at once: read it all, old ones are skipped by seq)
         uint32_t ip = 0; uint16_t port = 0;
         int n;
         uint16_t mfrom = 0;
         if (NET.melty) {  // (s187: the room's packets, byte for byte as the sender's code made them, under his room peer id)
             n = sora_melty_recv(&mfrom, buf, (int)sizeof buf);
             ip = nmelty_ip(mfrom), port = NMELTY_PORT;
-        } else n = nsock_recv(&NET.sock, buf, sizeof buf, &ip, &port);
+        } else n = nudp_recv(buf, (int)sizeof buf, &ip, &port, now);  // (s292: the frame checked + opened, reliable ones in order)
         if (n < 0) { NET.st.err++; break; }
         if (n == 0) break;
         NET.st.recv++;
@@ -730,11 +978,14 @@ static void net_recv_all(uint64_t now) {
             }
             continue;
         }
+        // (s293 mpsec6, review 2 N2) the identity rules FIRST (they were after our own-id re-roll below: any key holder's HELLO
+        // naming our id re-rolled it, every frame): a slot is one copy, its static key, and its player id fixed at the binding
+        if (!NET.melty && !g_net_loop && !nudp_id_claim(ip, port, player, now)) { NET.st.other++; continue; }
         if (!NET.melty && player == NET.me && (type == NET_OBJS || type == NET_OBJEV)) { NET.st.echo++; continue; }  // (s289 objs: our own broadcast back, as NET_GEAR's)
         if (NET.melty) {
             // (s187) the room never hands us our own packets back, and only its joins make slots: HELLO / BYE (an old build's)
             // and anything from a player the room has not announced (or who left) are dropped
-            if (type == NET_HELLO || type == NET_BYE || mfrom == NET.melty_self) { NET.st.other++; continue; }
+            if (type == NET_HELLO || type == NET_BYE || type == NET_STORY || type == NET_RTIME || mfrom == NET.melty_self) { NET.st.other++; continue; }  // (s292: STORY / RTIME are the UDP room's)
             int mk = net_slot_at(ip, port);
             if (mk < 0) { NET.st.other++; continue; }
             if (player == NET.me) {  // (two room ids with the same low byte: we re-roll, as on UDP)
@@ -744,18 +995,25 @@ static void net_recv_all(uint64_t now) {
         } else if (player == NET.me && (type == NET_SHOTS || type == NET_RUNES)) { NET.st.echo++; continue;  // (s289 shots: their seqs are their own counters, as below)
         } else if (player == NET.me && type == NET_LOOT) { NET.st.echo++; continue;  // (s289 loot: its own seq counter, as below)
         } else if (player == NET.me && type == NET_WORLD) { NET.st.echo++; continue;  // (s290 networld: its own seq counter, as below)
+        } else if (player == NET.me && (type == NET_STORY || type == NET_RTIME)) { NET.st.echo++; continue;  // (s292: their own seq counters)
         } else if (player == NET.me && (type == NET_EDMG || type == NET_ESYNC || type == NET_FIRE || type == NET_AREA || type == NET_REACT || type == NET_KILLS || type == NET_WARP || type == NET_DUEL || type == NET_GEAR)) { NET.st.echo++; continue; }  // (s166: its seq is a different counter than the SNAP seq below)
         else if (player == NET.me) {
+            // (s293 mpsec6 N2) the UDP room with a key: our own static key = our packet back; another copy's = re-rolled only
+            // while nobody plays with us, else refused (sora_net_udp.h nudp_own_id); -1 = the rule below (raw / no key)
+            int oi = nudp_own_id(ip, port, player, now);
+            if (oi == 0) { NET.st.echo++; continue; }
+            if (oi == 2) { NET.st.other++; continue; }
             // our own broadcast coming back (seq one we just used), or a peer that rolled our id: we re-roll
-            if ((uint16_t)(NET.seq - seq) < 256) {
+            if (oi < 0 && (uint16_t)(NET.seq - seq) < 256) {
                 NET.st.echo++;
                 int tg = net_tg_find(ip, port);  // (mp4: a learned address that is ourselves)
                 if (tg >= 0 && !NET.tg[tg].pinned) net_tg_del(tg);
                 net_alias_add(ip, port, -1);  // (mp4 review: net_learn never takes our own address again)
                 continue;
+            } else if (oi < 0) {
+                NET.me = net_roll_free(player);
+                LOG("[net] player id clash with %s: now %u\n", name[0] ? name : "the peer", NET.me);
             }
-            NET.me = net_roll_free(player);
-            LOG("[net] player id clash with %s: now %u\n", name[0] ? name : "the peer", NET.me);
         }
         if (g_net_loop) { NET.st.other++; continue; }  // (loopback: slot 0 is ours)
         int k = netslot_find(NET.slot, NET_MAX_PEERS, ip, port, player);
@@ -774,22 +1032,35 @@ static void net_recv_all(uint64_t now) {
                     LOG("[net] %s:%u is a 2nd address of peer %d \"%s\": same slot\n", net_ip_txt(ip, t), port, own + 1, NET.slot[own].p.name);
                 }
                 if (type == NET_BYE) continue;  // (he leaves through his real address too)
+                if (!NET.melty && !nudp_slot_follow(own, ip, port, now)) continue;  // (s292 mpsec4 R1: a silent slot moves to his live address, sora_net_udp.h)
                 k = own;
             }
         }
         if (k < 0 && (type == NET_OBJS || type == NET_OBJEV)) continue;  // (s289 objs: from nobody we know)
         if (k < 0 && type == NET_LOOT) continue;  // (s289 loot: from nobody we know)
         if (k < 0 && type == NET_WORLD) continue;  // (s290 networld: from nobody we know)
+        if (k < 0 && (type == NET_STORY || type == NET_RTIME)) continue;  // (s292: from nobody we know)
         if (k < 0) {
             if (type == NET_SHOTS || type == NET_RUNES) continue;  // (s289 shots: a stranger's shots)
             if (type == NET_BYE || type == NET_EDMG || type == NET_ESYNC || type == NET_FIRE || type == NET_AREA || type == NET_REACT || type == NET_KILLS || type == NET_WARP || type == NET_DUEL || type == NET_GEAR) continue;  // (a stranger leaving / a hit from nobody we know)
             k = net_slot_join(ip, port, player, name, type, now);
             if (k < 0) { NET.st.other++; continue; }
         } else if (NET.slot[k].ip == ip && NET.slot[k].port != port) {
-            char t[16];
-            LOG("[net] peer %d moved to %s:%u\n", k + 1, net_ip_txt(ip, t), port);
-            NET.slot[k].port = port;
+            if (!NET.melty && !NUDP_RAW() && nudp_keyed()) {
+                if (!nudp_slot_follow(k, ip, port, now)) continue;
+            } else {
+                static uint64_t said_at;
+                static uint32_t quiet;
+                char t[16];
+                if (!said_at || now >= said_at + 1000 || now < said_at) {  // (s293 mpsec5 LOW: at most one line a second, the rest counted in it)
+                    LOG("[net] peer %d moved to %s:%u%s\n", k + 1, net_ip_txt(ip, t), port, quiet ? " (and earlier moves not logged: one line a second)" : "");
+                    said_at = now ? now : 1, quiet = 0;
+                } else
+                    quiet++;
+                NET.slot[k].port = port;
+            }
         }
+        if (!NET.melty) nudp_slot_bind(k, ip, port, player);  // (s293 mpsec5 F4: a new slot takes the static key of the copy that made it)
         NetPeerSlot *sl = &NET.slot[k];
         NET.last_recv_ms = sl->last_recv_ms = now;
         sl->st.recv++;
@@ -797,7 +1068,8 @@ static void net_recv_all(uint64_t now) {
             bool fresh = sl->p.st == PEER_NONE, had = sl->p.name[0] != 0;
             peer_on_hello_seq(&sl->p, player, name, seq, now);
             if (fresh || (!had && sl->p.name[0])) LOG("[net] hello from \"%s\" (player %u, peer %d)\n", sl->p.name, player, k + 1);
-            if (fresh) NET.next_hello = now, memset(&sl->ed, 0, sizeof sl->ed), memset(&sl->rc, 0, sizeof sl->rc), memset(&sl->fi, 0, sizeof sl->fi), memset(&sl->es, 0, sizeof sl->es), memset(&sl->esev, 0, sizeof sl->esev);  // (a restarted peer counts its packet seqs anew)
+            nrn_joined(k, now);  // (s292 udpfollow: "<name> joined the room", once per slot)
+            if (fresh) no_feet_clear(player), NET.next_hello = now, memset(&sl->ed, 0, sizeof sl->ed), memset(&sl->rc, 0, sizeof sl->rc), memset(&sl->fi, 0, sizeof sl->fi), memset(&sl->es, 0, sizeof sl->es), memset(&sl->esev, 0, sizeof sl->esev);  // (a restarted peer counts its packet seqs anew; neon F3)
             for (int j = 0; j < npa; j++) net_learn(&pa[j], ip, port, now);
         } else if (type == NET_SNAP) {
             bool cur = peer_on_snap(&sl->p, &s, now);
@@ -815,7 +1087,7 @@ static void net_recv_all(uint64_t now) {
         } else if (type == NET_FIRE) {
             net_fire_recv(k, buf, n);
         } else if (type == NET_ESYNC) {
-            net_esync_recv(k, buf, n);
+            net_esync_recv(k, buf, n, now);
         } else if (type == NET_AREA) {
             net_area_recv(k, buf, n, now);  // (s191)
         } else if (type == NET_GEAR) {
@@ -832,8 +1104,13 @@ static void net_recv_all(uint64_t now) {
             net_warp_recv(k, buf, n, now);  // (s269)
         } else if (type == NET_DUEL) {
             net_duel_recv(k, buf, n, now);  // (s272)
+        } else if (type == NET_STORY) {
+            nudp_story_recv(k, buf, n);  // (s292: the UDP room's story)
+        } else if (type == NET_RTIME) {
+            nudp_rtime_recv(k, buf, n, now);  // (s292: the UDP room's time)
         } else if (type == NET_BYE) {
             LOG("[net] peer %d \"%s\" left (BYE)\n", k + 1, sl->p.name);
+            nrn_left(k, now);  // (s292 udpfollow)
             net_slot_free(k);
         }
     }
@@ -911,6 +1188,9 @@ static void net_tick(const float link_pos[3], uint64_t now) {
         peer_tick(&sl->p, now);
         if (was != PEER_NONE && sl->p.st == PEER_NONE) {  // (peer_tick reset it: 10 s quiet)
             LOG("[net] peer %d \"%s\" timed out (10 s quiet)\n", k + 1, sl->p.name);
+            nrn_left(k, now);  // (s292 udpfollow)
+            nrn_timeout_hint(k, now);  // (neon s304-5: one-time Tailscale / firewall HUD hint)
+            net_dns_lost(sl->ip, sl->port, now);  // (s306 dns: a pinned name at that address is looked up again soon)
             net_slot_free(k);
         } else if (sl->p.st == PEER_NONE && !g_net_loop) net_slot_free(k);  // (never went live: nothing to keep)
         else live += sl->p.st == PEER_LIVE;
@@ -918,10 +1198,11 @@ static void net_tick(const float link_pos[3], uint64_t now) {
     for (int i = 0; i < NET.ntg; i++)  // (a learned address that never answered is forgotten; gossip re-adds it)
         if (!NET.tg[i].pinned && now > NET.tg[i].born + NET_TG_LEARN_MS) net_tg_del(i--);
     if (now >= NET.next_hello && !g_net_loop) {
+        net_dns_pump(now);  // (s306 dns: peer-name answers -> pins, due names -> the worker; nothing without names)
         net_send_hellos();
-        bool waiting = live == 0;
+        bool waiting = live == 0 || ndns_unpinned(&NDT) > 0;  // (s306 dns: a name not found yet keeps the 1 s round)
         for (int i = 0; i < NET.ntg; i++) waiting = waiting || net_slot_at(NET.tg[i].ip, NET.tg[i].port) < 0;
-        NET.next_hello = now + (waiting ? NET_HELLO_MS : NET_HELLO_LIVE_MS);
+        NET.next_hello = now + nrn_hello_ms(waiting);  // (s292 udpfollow: = (waiting ? NET_HELLO_MS : NET_HELLO_LIVE_MS) with netkeepalive 0)
     }
     if (now >= NET.next_snap && NET.have_feet) {
         NET.next_snap = NET.next_snap && now - NET.next_snap < NET_SNAP_MS ? NET.next_snap + NET_SNAP_MS : now + NET_SNAP_MS;
@@ -937,6 +1218,8 @@ static void net_tick(const float link_pos[3], uint64_t now) {
     esa_tick(&g_esa);  // (s175: re-apply `set esyncatk 2` after a hot reload)
     esp_tick(now);     // (s176 R2 diag lines; s178 club ON / OFF sync hooks + counters)
     net_esync_tick(link_pos, now);  // (s168 v7: enemy sync, off unless `set esync 1`)
+    nudp_pump(now);  // (s292: the UDP path's resends / acks / room, after every send of this tick)
+    nrn_tick(now);  // (s292 udpfollow: a waiting "joined / left the room" note, when the note line is free)
 }
 static void net_tick_idle(uint64_t now) { net_tick(NULL, now); }
 
@@ -999,11 +1282,21 @@ static void net_story_pump(void) {
     uint16_t from = 0;
     for (int i = 0; i < 256 && sora_melty_trigger_next(&from, key, (int)sizeof key, val, (int)sizeof val, &len); i++) {}
 }
+// (s292) the UDP room's story, drained the same way (sora_net_udp.h keeps it; each change once, our own writes excepted)
+static void net_story_pump_udp(void) {
+    static char key[NET_STORY_KEY_MAX + 1];
+    static uint8_t val[NET_STORY_VAL_MAX];
+    int len = 0, del = 0;
+    for (int i = 0; i < 256 && nst_next(&NU.story, key, (int)sizeof key, val, (int)sizeof val, &len, &del); i++)
+        if (!strcmp(key, CLOCK_KEY)) ck_value(val, len, del);
+}
 // once a frame (net_frame, net_sora_off): in a Melty room the story, then the clock; outside one ck_frame returns at once
 // unless it still holds something (released then) or the fake clock is on
 static void net_clock_frame(void) {
     if (NET.melty) net_story_pump();
-    ck_frame(NET.melty && sora_melty_connected());
+    else net_story_pump_udp();  // (s292)
+    g_ck_udp_room = !NET.melty;
+    ck_frame(NET.melty ? sora_melty_connected() != 0 : nudp_room_with_friend());  // (s292: a UDP room with a friend in it counts)
 }
 
 static void net_table_log(void) {
@@ -1014,6 +1307,7 @@ static void net_table_log(void) {
     for (int i = 0; i < NET.ntg; i++)
         LOG("[net]   %s %s:%u%s\n", NET.tg[i].pinned ? "pin    " : "learned", net_ip_txt(NET.tg[i].ip, t), NET.tg[i].port,
             net_slot_at(NET.tg[i].ip, NET.tg[i].port) >= 0 ? " (connected)" : "");
+    net_dns_table_log();  // (s306 dns: the names, masked)
     for (int k = 0; k < NET_MAX_PEERS; k++) {
         const NetPeerSlot *s = &NET.slot[k];
         if (s->used) LOG("[net]   slot %d: \"%s\" player %u %s:%u st %d, last recv %lld ms ago\n", k + 1, s->p.name, s->p.player,
@@ -1030,11 +1324,12 @@ static void net_diag_log(void) {
         NET.st.err, NET.st.ev_sent, NET.st.ev_fresh, NET.st.ev_played, NET.st.lost_out, NET.st.lost_in, NET.nevq,
         NET.last_recv_ms ? (long long)(now - NET.last_recv_ms) : -1LL);
     net_table_log();
+    nudp_diag();  // (s292: the UDP path's key / reliable / room lines; nothing in a Melty room)
     for (int k = 0; k < NET_MAX_PEERS; k++) {
         const NetPeerSlot *s = &NET.slot[k];
         if (!s->used) continue;
-        LOG("[net] slot %d \"%s\": st %d n %d, recv %u stale %u, events fresh %u played %u lost_in %u, queued in %d\n", k + 1, s->p.name,
-            (int)s->p.st, s->p.n, s->st.recv, s->st.stale, s->st.ev_fresh, s->st.ev_played, s->st.lost_in, s->ninq);
+        LOG("[net] slot %d \"%s\": st %d n %d, recv %u stale %u, events fresh %u played %u lost_in %u over the budget %u, queued in %d\n", k + 1, s->p.name,
+            (int)s->p.st, s->p.n, s->st.recv, s->st.stale, s->st.ev_fresh, s->st.ev_played, s->st.lost_in, s->st.ev_over, s->ninq);
         // (s187) one fixed line per slot for Melty's two-copy test (keep its words): is this slot receiving SNAPs?
         LOG("[net] diag slot %d \"%s\" snap rx %u last %lld ms ago\n", k + 1, s->p.name, s->st.snap, s->last_snap_ms ? (long long)(now - s->last_snap_ms) : -1LL);
     }
@@ -1058,6 +1353,7 @@ static void net_diag_log(void) {
     net_react_diag();  // (s194)
     net_kills_diag();  // (s196)
     net_noauto_diag();  // (s289)
+    nrn_diag();  // (s292 udpfollow)
     net_loot_diag();  // (s289 loot)
     net_world_diag();  // (s290 networld)
     avatar_diag();
@@ -1077,6 +1373,10 @@ static bool net_live_set(const char *key, int v) {
     else if (net_loot_live_set(key, v)) {}  // (s289 loot: netloot / netlootlog)
     else if (net_world_live_set(key, v)) {}  // (s290 networld: networld / networldlog / networldfam)
     else if (np_live_set(key, v)) {}  // (s289 nopause: netnopause / netnopauselog / netnopausedmg / netnopausestep)
+    else if (nudp_live_set(key, v)) {}  // (s292 mpcore: netrel / netrellog / udproom)
+    else if (nrn_live_set(key, v)) {}  // (s292 udpfollow: netkeepalive)
+    else if (ev_live_set(key, v)) {}  // (neon W3: evlog)
+    else if (net_dns_live_set(key, v)) {}  // (s306 dns: netdns / netdnslog)
     else if (!strcmp(key, "mclockfake")) ck_fake((float)v);  // (s191: whole hours; sora.c reads "set mclockfake 21.5" as a float first)
     else if (!strcmp(key, "netloop")) {
         if (g_net_loop == (v != 0)) return true;  // (a live rewrite re-applies every line: only a change resets the peers)
@@ -1180,7 +1480,7 @@ static bool net_live_set(const char *key, int v) {
 
 // live line commands: true = a net line
 static bool net_live_line(const char *ln) {
-    if (strncmp(ln, "net ", 4)) return false;
+    if (strncmp(ln, "net ", 4)) return nmf_live_line(ln);  // (s311 magcarry: "mag ..." lab lines, sora_net_magfake.h)
     const char *a = ln + 4;
     while (*a == ' ') a++;
     if (!strncmp(a, "peer", 4) && (a[4] == 0 || a[4] == ' ' || a[4] == '\r' || a[4] == '\n')) {
@@ -1191,6 +1491,7 @@ static bool net_live_line(const char *ln) {
         if (!al) net_table_log();
         else if (al == 3 && !strncmp(arg, "off", 3)) {
             for (int i = 0; i < NET.ntg; i++) net_tg_del(i--);  // (pins and learned ones)
+            net_dns_clear();  // (s306 dns: the names too, and any answer still coming)
             LOG("[net] pins cleared: discovery\n");
         } else net_pin_list(arg, GetTickCount64());
         NET.next_hello = 0;
@@ -1199,6 +1500,11 @@ static bool net_live_line(const char *ln) {
         NET.next_hello = 0;  // (tell the peers now)
         LOG("[net] name \"%s\"\n", NET.name);
     } else if (!strcmp(a, "diag")) net_diag_log();
-    else LOG("[net] unknown line \"%s\" (net peer [<ip>[:port]|off], net name <s>, net diag)\n", ln);
+    else if (!strncmp(a, "key ", 4) || !strcmp(a, "key")) {  // (s292 lab: a room key from the live file; "net key" alone clears it)
+        nudp_key_line(a[3] ? a + 4 : "");  // (s292 review L5: the whole passphrase, as the env one: no 128-byte cut)
+    } else {
+        char m[256];  // (s292 review L5: "net Key x" / "net keyx"...: never the passphrase in the log)
+        LOG("[net] unknown line \"%s\" (net peer [<ip>[:port]|off], net name <s>, net key <passphrase>, net diag)\n", nudp_mask_key(ln, m, (int)sizeof m));
+    }
     return true;
 }

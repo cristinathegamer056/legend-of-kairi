@@ -9,6 +9,7 @@ flat_as, puppet_as, add_info, Rstb), the same steps; only the horses, not its pl
 Reads (never writes) the romfs:
   Actor/Pack/GameRomHorse*.sbactorpack (the PR's list: GameRomHorse, 00L ... 23, Epona, Bone, Bone_AllDay, Nushi),
     GameROMMotorcycle, GameRomHorseSaddle_* / GameRomHorseReins_*   the horses and their tack
+  (s292) Actor/Pack/Horse_Link_Mane* (MANES: not the _Grabbed ones)   the manes + tails
   Actor/Pack/Dm_Npc_Rito_HeroSoul_Kago (else in Pack/TitleBG.pack): a DemoNPC's actor link (an NPC the game draws, no AI)
   Actor/Pack/Dm_Animal_Heron_A: its AI program (one that only stands); Actor/Pack/PauseMenuPlayer: its ActorInfo entry
   Actor/ActorInfo.product.sbyml, System/Resource/ResourceSizeTable.product.srsizetable
@@ -16,7 +17,9 @@ Writes <out>/, laid out as a RomFS overlay (horse_install.py puts it into data/o
   Actor/Pack/OnlineHorse_<actor>.sbactorpack   a horse: its ModelList, its AS list + each AS as one clip (OE_<file>: the
                                                PR's flat_as, the first clip down each choice's "default"), the DemoNPC's
                                                actor link: no AI of its own, no physics, nothing to ride, hit or pick up.
-                                               A saddle / reins: its ModelList alone.
+                                               A saddle / reins: its ModelList alone. (s292) A horse also its
+                                               Foot_Visibility + Horseshoe AS as they are; a mane: its ModelList,
+                                               a horse's AS (flat) + its collar AS as ManeCoat_<D|T|E|Z>.
   Actor/ActorInfo.product.sbyml                the romfs' own + one entry per puppet (PauseMenuPlayer's, with the horse's
                                                bfres / model / bounds; profile DemoNPC; traverseDist 1000), by its hash
   System/Resource/ResourceSizeTable.product.srsizetable   the romfs' own + the new files' sizes (an existing size is never
@@ -248,6 +251,23 @@ COAT_ORDER = "DTEZ"   # (= runtime/sora_net_objs_core.h NHC_DOCILE.. NHC_ZELDA)
 COAT_FRAMES = 32      # (= NH_COAT_FRAMES: frames 0..31 fit the record's coat byte)
 COAT_CLIPS = (62, 83)  # (AS element TypeIndex: the shader-param / texture-pattern clip, as in Horse_Link_Collar_Shader.bas)
 
+# (s292 mane) what else makes a horse look like itself (s292 RenderDoc lab: the body coat was right; the puppet had no mane / tail
+# and always drew its legs' Foot mesh + horseshoes). BotW 1.9.0 code (static; runtime/sora_net_objs_core.h nh_mane_* has the
+# addresses): the Horse plays "Horseshoe" in AS slot 3 and "Foot_Visibility" in slot 5 at its own frames (bone-visibility clips,
+# TypeIndex 39, Rate 0: flat_as keeps TypeIndex 67 clips only, so the s289 / s291 puppets had neither); they are now copied
+# as they are (VIS_AS). The mane + tail are another actor, Horse_Link_Mane_XX: each (but the _Grabbed ones) gets a puppet too,
+# OnlineHorse_Horse_Link_Mane_XX: the mane's model list, the AS of a horse it sits on (flattened as the horse puppets': its
+# body bones are the horse's; GUESS that the horse's animations drive them by bone name) and the mane's collar AS by coat
+# family, "ManeCoat_<D|T|E|Z>" (as they are: Rate 0; the DLL sets the frame), with the mane's anim resources added.
+VIS_AS = ("Foot_Visibility", "Horseshoe")  # (the horse AS list's names; the DLL plays them by these names)
+# (= runtime/sora_net_objs_core.h NH_MANES, the same order: the record carries 1 + the index; test_horse_bake.py compares them)
+MANES = ("Horse_Link_Mane", "Horse_Link_Mane_Reduction", "Horse_Link_Mane_00L", "Horse_Link_Mane_00L_Reduction", "Horse_Link_Mane_01",
+         "Horse_Link_Mane_01_Reduction", "Horse_Link_Mane_02", "Horse_Link_Mane_03", "Horse_Link_Mane_04", "Horse_Link_Mane_05",
+         "Horse_Link_Mane_06", "Horse_Link_Mane_07", "Horse_Link_Mane_08", "Horse_Link_Mane_09")
+MANE_HORSE = {"_00L": "GameRomHorse00L"}  # (whose AS a mane's puppet gets: GameRomHorse00L's for its _00L manes, else MANE_HORSE_ANY's)
+MANE_HORSE_ANY = "GameRomHorse01"
+MANE_COAT = {"Docile": "D", "Touchy": "T", "Epona": "E", "Zelda": "Z"}  # (Horse_Link_Mane_Collar_<x>: the mane AS clips' FileName)
+
 
 def fmaa_frames(bfres):
     """a Switch BFRES (v5, BotW's): its material anims' names -> frame count (FMAA +0x10 name offset, the string a u16 length
@@ -353,7 +373,7 @@ class Baker:
         out.sort(key=lambda x: (COAT_ORDER.index(x[0][5]), x[0]))
         return out, ", ".join(sorted(note, key=lambda n: COAT_ORDER.index(n[0]) if n[0] in COAT_ORDER else 9))
 
-    def puppet_as(self, pack, asl_file, online, frames=None):
+    def puppet_as(self, pack, asl_file, online, frames=None, vis=False, extra=None):
         """(PR puppet_as) the puppet's AS list (named as the puppet; the horse's animations kept) and AS: each of the
         horse's AS as one clip, OE_<its file>; (s291) with `frames` (its model's anims) also its coat AS, Coat_<f>_<nn>.
         None: no AS with a clip"""
@@ -364,13 +384,30 @@ class Baker:
             fn = str(o.params["Filename"].v)
             f = pack.get_file("Actor/AS/%s.bas" % fn)
             flat = flat_as(f.data) if f else None
+            if flat is None and vis and f is not None and str(o.params["Name"].v) in VIS_AS:  # (s292 mane: as it is)
+                flat = bytes(f.data)
+                self.sizes["Actor/AS/OE_%s.bas" % fn] = max(self.rstb.get("Actor/AS/%s.bas" % fn) or 0, self.rstb.get("Actor/AS/Player_Wait.bas") or 0)
+            elif flat is not None:
+                self.sizes["Actor/AS/OE_%s.bas" % fn] = self.rstb.get("Actor/AS/Player_Wait.bas")
             if flat is None:
                 continue
             rows.append((o.params["Name"], "OE_" + fn))
             files["Actor/AS/OE_%s.bas" % fn] = flat
-            self.sizes["Actor/AS/OE_%s.bas" % fn] = self.rstb.get("Actor/AS/Player_Wait.bas")
         if not files:
             return None
+        if extra is not None:  # (s292 mane: (rows, {path: (bytes, rstb size)}, AddRes objects to add))
+            xrows, xfiles, xres = extra
+            rows.extend(xrows)
+            for p2, (data, size) in xfiles.items():
+                files[p2] = data
+                self.sizes[p2] = size
+            ar = asl2.lists["AddReses"] if "AddReses" in asl2.lists else oead.aamp.ParameterList()
+            have = {str(o.params["Anim"].v) for o in ar.objects.values() if "Anim" in o.params}
+            for o in xres:
+                if "Anim" in o.params and str(o.params["Anim"].v) not in have:
+                    ar.objects["AddRes_%d" % len(ar.objects)] = o
+                    have.add(str(o.params["Anim"].v))
+            asl2.lists["AddReses"] = ar
         if frames is not None:  # (s291 horsefix: the coat AS)
             coat, note = self.coat_files(pack, asl2, frames)
             for nm, fn, data, size in coat:
@@ -429,10 +466,55 @@ class Baker:
         if not ml or not asl:
             raise ValueError("no model list (%s) / AS list (%s)" % (user, as_user))
         online = PREFIX + piece
-        has = self.puppet_as(a, asl, online, frames=self.model_frames(ml.data))
+        has = self.puppet_as(a, asl, online, frames=self.model_frames(ml.data), vis=True)
         if not has:
             raise ValueError("no AS with a clip")
         n_as = sum(1 for p2 in has if p2.startswith("Actor/AS/OE_") and not p2.startswith("Actor/AS/OE_Coat_"))
+        return online, self.build(online, bytes(ml.data), as_files=has, users={"ASUser": online}), n_as
+
+    def mane(self, piece):
+        """(s292 mane) a mane's puppet: its model list, the AS of a horse it sits on (flattened) + its collar AS by coat family"""
+        a = self.r.actor_pack(piece)
+        lt = self.link_target(a)
+        user, as_user = str(lt.params["ModelUser"].v), str(lt.params["ASUser"].v)
+        ml = a.get_file("Actor/ModelList/%s.bmodellist" % user)
+        masl = a.get_file("Actor/ASList/%s.baslist" % as_user)
+        if not ml or not masl:
+            raise ValueError("no model list (%s) / AS list (%s)" % (user, as_user))
+        src = next((h2 for k, h2 in MANE_HORSE.items() if k in piece), MANE_HORSE_ANY)
+        h = self.r.actor_pack(src)
+        hasl = h.get_file("Actor/ASList/%s.baslist" % str(self.link_target(h).params["ASUser"].v))
+        if not hasl:
+            raise ValueError("%s: no AS list" % src)
+        mio = pio(masl.data)
+        rows, xfiles, seen = [], {}, set()
+        for o in mio.lists["ASDefines"].objects.values():
+            fn = str(o.params["Filename"].v)
+            f = a.get_file("Actor/AS/%s.bas" % fn)
+            if f is None:
+                continue
+            fam = None
+            for e in pio(f.data).lists["Elements"].lists.values():
+                par = e.objects["Parameters"]
+                if int(par.params["TypeIndex"].v) in COAT_CLIPS and "FileName" in par.params:
+                    clip = str(par.params["FileName"].v)
+                    fam = next((v for k2, v in MANE_COAT.items() if clip.endswith("_Collar_" + k2)), None)
+                    break
+            if fam is None or fam in seen:
+                continue
+            seen.add(fam)
+            rows.append((oead.aamp.Parameter(oead.FixedSafeString32("ManeCoat_" + fam)), "OE_" + fn))
+            xfiles["Actor/AS/OE_%s.bas" % fn] = (bytes(f.data), max(self.rstb.get("Actor/AS/%s.bas" % fn) or 0,
+                                                                     self.rstb.get("Actor/AS/Player_Wait.bas") or 0))
+        if not rows:
+            raise ValueError("no collar AS")
+        xres = list(mio.lists["AddReses"].objects.values()) if "AddReses" in mio.lists else []
+        online = PREFIX + piece
+        has = self.puppet_as(h, hasl, online, extra=(rows, xfiles, xres))
+        if not has:
+            raise ValueError("%s: no AS with a clip" % src)
+        self.coat_note[online] = "AS of %s + %s" % (src, ", ".join("ManeCoat_" + x for x in COAT_ORDER if x in seen))
+        n_as = sum(1 for p2 in has if p2.startswith("Actor/AS/OE_"))
         return online, self.build(online, bytes(ml.data), as_files=has, users={"ASUser": online}), n_as
 
     def tack(self, piece):
@@ -547,8 +629,9 @@ def main(argv):
     names = sorted(os.listdir(os.path.join(root, "Actor", "Pack")))
     horses = [n[:-len(".sbactorpack")] for n in names if HORSE_RE.match(n)]
     tack = [n[:-len(".sbactorpack")] for n in names if TACK_RE.match(n)]
+    manes = [m for m in MANES if m + ".sbactorpack" in names]  # (s292 mane)
     lines, packs, made = [], {}, []
-    for piece, fn in [(p, b.horse) for p in horses] + [(p, b.tack) for p in tack]:
+    for piece, fn in [(p, b.horse) for p in horses] + [(p, b.tack) for p in tack] + [(p, b.mane) for p in manes]:
         if not name_ok(PREFIX + piece):
             lines.append("%s skipped: its puppet's name is longer than %d / not letters, digits, _" % (piece, NAME_MAX))
             continue
@@ -582,13 +665,13 @@ def main(argv):
     for rel in sorted(files):
         write_atomic(os.path.join(out, *rel.split("/")), files[rel])
     write_atomic(os.path.join(out, LIST), ("\n".join(lines) + "\n").encode("utf-8"))
-    man = {"tool": "tools/sorabuild/nethorse/horse_bake.py (s289 objs part 4, s291 coat AS; after Savage Wind PR #294 by byluki, MIT)",
+    man = {"tool": "tools/sorabuild/nethorse/horse_bake.py (s289 objs part 4, s291 coat AS, s292 manes; after Savage Wind PR #294 by byluki, MIT)",
            "romfs_inputs": {rel: sha256(data) for rel, data in sorted(b.inputs.items())},
            "files": {rel: sha256(files[rel]) for rel in sorted(files)}}
     write_atomic(os.path.join(out, MANIFEST), (json.dumps(man, indent=1, sort_keys=True) + "\n").encode("utf-8"))
-    print("horse_bake: %d puppets (%d horses, %d saddles / reins) into %s; %d skipped (see %s)" % (
-        len(ok), sum(1 for o, p in made if o in ok and not TACK_RE.match(p + ".sbactorpack")),
-        sum(1 for o, p in made if o in ok and TACK_RE.match(p + ".sbactorpack")), out,
+    print("horse_bake: %d puppets (%d horses, %d saddles / reins, %d manes) into %s; %d skipped (see %s)" % (
+        len(ok), sum(1 for o, p in made if o in ok and not TACK_RE.match(p + ".sbactorpack") and p not in MANES),
+        sum(1 for o, p in made if o in ok and TACK_RE.match(p + ".sbactorpack")), sum(1 for o, p in made if o in ok and p in MANES), out,
         sum(1 for ln in lines if " skipped: " in ln), LIST))
 
 

@@ -976,8 +976,8 @@ static bool test_dbg_outfit_rows(void) {
     pt_(2, CP_BTN_RIGHT); CHECK(PO.db_set == 1 && PO.db_val >= 1 && P.db_v[0] >= 1);
     pt_(2, CP_BTN_DOWN);  // row 6 = Unlock Keyblades = backend row 1
     pt_(2, CP_BTN_A); CHECK(PO.db_set == 2 && PO.db_val == 1 && P.db_v[1] == 1);
-    for (int i = 0; i < CP_DB_ROWS; i++) pt_(2, CP_BTN_DOWN);  // the list scrolls: the last row (No Clip) is reachable
-    CHECK(P.db_row == CP_DB_ROWS - 1 && P.db_top == CP_DB_ROWS - CP_DB_VIS && CP_DB_ORD[P.db_row] == 6);
+    for (int i = 0; i < CP_DB_ROWS && P.db_row < CP_DB_BASE_ROWS - 1; i++) pt_(2, CP_BTN_DOWN);  // the list scrolls: the page's own last row (No Clip) is reachable (s293: the Co-op Tests rows follow it)
+    CHECK(P.db_row == CP_DB_BASE_ROWS - 1 && P.db_top == CP_DB_BASE_ROWS - CP_DB_VIS && CP_DB_ORD[P.db_row] == 6);
     pt_(2, CP_BTN_A); CHECK(PO.db_set == 7 && PO.db_val == 1);
     char b[32];
     cp_db_value_(b, sizeof b, &P, 1); CHECK(!strcmp(b, "Normal"));
@@ -990,7 +990,7 @@ static bool test_dbg_s233_rows(void) {
     GD = GV, GD.db_v[11] = PCH_GOOFY, GD.db_party_have = 1u << PCH_RIKU, GD.db_party_none = 1;
     PV = &GD;
     CHECK(dbg_open_());
-    CHECK(CP_DB_ORD[7] == 2 && CP_DB_ORD[8] == 12 && CP_DB_ORD[9] == 15 && CP_DB_ORD[10] == 13 && CP_DB_ORD[11] == 14 && CP_DB_ORD[CP_DB_ROWS - 1] == 6);
+    CHECK(CP_DB_ORD[7] == 2 && CP_DB_ORD[8] == 12 && CP_DB_ORD[9] == 15 && CP_DB_ORD[10] == 13 && CP_DB_ORD[11] == 14 && CP_DB_ORD[CP_DB_BASE_ROWS - 1] == 6);
     for (int i = 0; i < 8; i++) pt_(2, CP_BTN_DOWN);  // shown row 8 = Infinite Drive (backend 12): a toggle
     CHECK(P.db_row == 8 && P.db_top == 2);
     pt_(2, CP_BTN_A); CHECK(PO.db_set == 13 && PO.db_val == 1 && P.db_v[12] == 1);
@@ -1025,6 +1025,74 @@ static bool test_dbg_s233_rows(void) {
     PV = &GV;
     return true;
 }
+
+#if SORA_COOPDBG
+// (s293 dbgcoop) the Co-op Tests rows after No Clip: R1 jumps there (title "Co-op Tests"), L1 back; toggles / the list / Warp to
+// Friend / an action give db_set = backend row + 1 (backend = shown row there); a status row's A = a read; the page's own rows
+// and their order are unchanged
+static int dbc_row_(const char *key_or_name) {
+    for (int i = 0; i < DBC_N; i++)
+        if ((DBC_ROWS[i].key && !strcmp(DBC_ROWS[i].key, key_or_name)) || !strcmp(DBC_ROWS[i].name, key_or_name)) return CP_DB_BASE_ROWS + i;
+    return -1;
+}
+static bool dbg_title_is_(const char *t) {
+    const CsNode *tn = &P.tree.n[P.tree.n[P.root[1]].kid0];
+    return !strcmp(tn->d.text, t);
+}
+static bool test_dbg_coop_rows(void) {
+    GD = GV, GD.db_v[11] = PCH_GOOFY;
+    int fr = dbc_row_("Friends"), wf = dbc_row_("Warp to Friend"), mf = dbc_row_("magslamfree"), be = dbc_row_("netbodyeps");
+    int crate = dbc_row_("Warp: Iron crate"), room = dbc_row_("Room");
+    CHECK(fr > 0 && wf > 0 && mf > 0 && be > 0 && crate > 0 && room == CP_DB_BASE_ROWS);
+    GD.db_v[fr] = 1 << 0 | 1 << 2;  // slots 1 + 3 live
+    snprintf(GD.db_fname[0], DBC_FNAME, "Ann"), snprintf(GD.db_fname[2], DBC_FNAME, "Bob");
+    GD.db_v[wf] = 0;
+    PV = &GD;
+    CHECK(dbg_open_());
+    CHECK(dbg_title_is_("Debug Menu"));
+    pt_(2, CP_BTN_R); CHECK(P.db_row == CP_DB_BASE_ROWS && PO.se == CP_SE_CURSOR && P.db_top <= P.db_row && P.db_row < P.db_top + CP_DB_VIS);
+    CHECK(dbg_title_is_("Co-op Tests"));
+    char b[32];
+    cp_db_value_(b, sizeof b, &P, room); CHECK(!strcmp(b, "Off"));  // (GD: 0)
+    pt_(2, CP_BTN_A); CHECK(PO.db_set == room + 1 && PO.se == CP_SE_CURSOR);  // a status row: A = read again
+    pt_(2, CP_BTN_RIGHT); CHECK(PO.db_set == 0);  // (nothing to change)
+    pt_(2, CP_BTN_DOWN); cp_db_value_(b, sizeof b, &P, fr); CHECK(!strcmp(b, "2"));
+    while (P.db_row < mf) pt_(2, CP_BTN_DOWN);
+    CHECK(P.db_row == mf && P.db_row < P.db_top + CP_DB_VIS);
+    cp_db_value_(b, sizeof b, &P, mf); CHECK(!strcmp(b, "Off"));
+    pt_(2, CP_BTN_A); CHECK(PO.db_set == mf + 1 && PO.db_val == 1 && P.db_v[mf] == 1);
+    pt_(2, CP_BTN_RIGHT); CHECK(PO.db_set == 0);  // (already On)
+    pt_(2, CP_BTN_LEFT); CHECK(PO.db_set == mf + 1 && PO.db_val == 0);
+    while (P.db_row < be) pt_(2, CP_BTN_DOWN);
+    pt_(2, CP_BTN_LEFT); CHECK(PO.se == CP_SE_ERROR && PO.db_set == 0);  // Off .. All, clamped
+    pt_(2, CP_BTN_RIGHT); CHECK(PO.db_set == be + 1 && PO.db_val == 1); cp_db_value_(b, sizeof b, &P, be); CHECK(!strcmp(b, "Lifts"));
+    pt_(2, CP_BTN_RIGHT); pt_(2, CP_BTN_RIGHT); CHECK(PO.se == CP_SE_ERROR && P.db_v[be] == 2);
+    pt_(2, CP_BTN_A); CHECK(PO.db_set == be + 1 && PO.db_val == 0);  // A wraps
+    while (P.db_row < wf) pt_(2, CP_BTN_DOWN);
+    cp_db_value_(b, sizeof b, &P, wf); CHECK(!strcmp(b, "Ann"));
+    pt_(2, CP_BTN_RIGHT); CHECK(PO.db_set == 0 && P.db_v[wf] == 2); cp_db_value_(b, sizeof b, &P, wf); CHECK(!strcmp(b, "Bob"));  // (slot 2 empty: skipped)
+    pt_(2, CP_BTN_RIGHT); CHECK(PO.se == CP_SE_ERROR && P.db_v[wf] == 2);
+    pt_(2, CP_BTN_A); CHECK(PO.db_set == wf + 1 && PO.db_val == 2 && PO.se == CP_SE_DECIDE);
+    pt_(2, CP_BTN_DOWN); CHECK(P.db_row == crate);
+    pt_(2, CP_BTN_A); CHECK(PO.db_set == crate + 1 && PO.db_val == 1);
+    cp_db_value_(b, sizeof b, &P, crate); CHECK(!strcmp(b, "Go"));  // (the glue writes 1 = "On close" back; the page alone does not)
+    P.db_v[crate] = 1; cp_db_value_(b, sizeof b, &P, crate); CHECK(!strcmp(b, "On close"));
+    pt_(2, CP_BTN_A); CHECK(PO.db_set == crate + 1 && PO.db_val == 0);  // again = call it off
+    for (int i = 0; i < CP_DB_ROWS; i++) pt_(2, CP_BTN_DOWN);
+    CHECK(P.db_row == CP_DB_ROWS - 1 && P.db_top == CP_DB_ROWS - CP_DB_VIS);  // the last co-op row, the window follows
+    pt_(2, CP_BTN_L); CHECK(P.db_row == 0 && P.db_top == 0 && dbg_title_is_("Debug Menu"));
+    pt_(2, CP_BTN_A); CHECK(PO.db_set == 8);  // the page's own row 0 = Become Sora (backend 7), as before
+    GD.db_v[fr] = 0, memset(GD.db_fname, 0, sizeof GD.db_fname);  // nobody in the room: Warp to Friend says None, A = the error SE
+    CHECK(dbg_open_());
+    pt_(2, CP_BTN_R); while (P.db_row < wf) pt_(2, CP_BTN_DOWN);
+    cp_db_value_(b, sizeof b, &P, wf); CHECK(!strcmp(b, "None"));
+    pt_(2, CP_BTN_A); CHECK(PO.se == CP_SE_ERROR && PO.db_set == 0);
+    pt_(2, CP_BTN_RIGHT); CHECK(PO.se == CP_SE_ERROR && PO.db_set == 0);
+    for (int i = CP_DB_BASE_ROWS; i < CP_DB_ROWS; i++) CHECK(strlen(cp_db_name_(i)) <= 23 && strlen(cp_db_help0_(i)) <= 23);  // (CsDesc: 23 chars; the co-op rows)
+    PV = &GV;
+    return true;
+}
+#endif
 
 static bool test_equip_forms(void) {
     ge_(KB_KINGDOM_KEY, KB_STAR_SEEKER);
@@ -1199,6 +1267,9 @@ int main(int argc, char **argv) {
     RUN(test_equip_forms);
     RUN(test_dbg_outfit_rows);
     RUN(test_dbg_s233_rows);
+#if SORA_COOPDBG
+    RUN(test_dbg_coop_rows);  // (s293 dbgcoop)
+#endif
     RUN(test_eqarmor_none_guard);
     RUN(test_text_long_cap);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);

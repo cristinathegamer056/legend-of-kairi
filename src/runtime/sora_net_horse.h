@@ -17,6 +17,13 @@
 //   A load (NET.loading, another Link actor, our Link 100 m away in a frame; PR load_update): puppets the game still has are
 //   kept, else all are forgotten (the game deleted them; requests under way = orphans) and nothing is asked for 1 s; dead:
 //   nothing asked for, then 3 s (PR: 60 / 180 frames).
+//   (s292 mane, live `set nethorsemane 1`, default OFF; key 0 = none of this runs: no reads, no record bytes, no calls) sent: our
+//     horse's mane actor (its links +0x850 / +0x840, the awake one), Foot_Visibility frame and Horseshoe frame (NET_HORSE_X);
+//     received: his horse puppet plays Foot_Visibility (slot 5) + Horseshoe (slot 3) at those frames, and a second puppet,
+//     OnlineHorse_Horse_Link_Mane_XX (horse_bake.py), stands where his horse puppet stands, plays the same AS (its horse body
+//     bones; GUESS that the horse's animations drive them by bone name) and the mane's collar AS at the coat frame (slot 1).
+//     The mane puppets live in a second mapping (NHM: "..._nethmane_..."), so the first mapping's layout / name stay as they
+//     were (an earlier DLL copy's puppets are still found); NHS.sh is pointed at it while the shared code runs on manes.
 //   The pieces and the request handles (the game writes its unit into them later, from its own threads) live in a named file
 //   mapping of this process; the first view is kept (the game keeps the handles' addresses): a DLL hot reload looks for it
 //   once (also with every key 0) and deletes the old copy's puppets instead of leaving them standing.
@@ -68,7 +75,7 @@ static struct {
     // (s291 horsefix, nethorsecoat) ours: the coat byte of the horse we ride (nh_coat_read); his: the coat his horse puppet wears
     // (per DLL copy: a hot reload plays it again); a refused one is asked again NH_RETRY_MS later, NH_FAILS times at most
     uint8_t hcoat;
-    struct { uint64_t actor; uint8_t coat, tried, fails; uint64_t retry_at; } coat[NET_MAX_PEERS];
+    struct { uint64_t actor; uint8_t coat, tried, fails; uint64_t retry_at; uint32_t id; } coat[NET_MAX_PEERS];  // (id: s292 mane, below)
     bool purge;  // (key off / the room over / an earlier DLL copy's: every puppet goes at the next frame)
     bool probed;  // (once per DLL copy: an earlier copy's mapping looked for)
     // loads / death (PR load_update): nothing asked for until settle_until
@@ -79,6 +86,19 @@ static struct {
     NhRm rm[NET_MAX_PEERS][NH_PARTS];
     struct { uint32_t tx_rec, rx_rec, requested, made, failed, ask_refused, pooled, reused, deleted, orphaned, as_played, removed, loads, kept, far_on, rm_waits; } st;
 } NHS;
+
+// (s292 mane) live "set nethorsemane 1" (default OFF): our horse's mane / foot / horseshoe go with it; his puppet wears them
+static int g_net_horse_mane;
+static struct {
+    NhShared *sh;  // (the manes' own mapping, made with the first mane wanted; per piece: part[k][0], pool[k], orphans, handles)
+    bool sh_tried, purge;
+    uint8_t hmane, hfoot, hshoe;  // ours (nh_mane_read, with each look)
+    uint64_t said_for; uint8_t said[3];
+    struct { uint8_t mane, foot, shoe; } rx[NET_MAX_PEERS];  // his (part 0 records)
+    NhWear vis[NET_MAX_PEERS], cfr[NET_MAX_PEERS], mcoat[NET_MAX_PEERS];  // his horse puppet's slots 3 + 5, its coat frame again; his mane puppet's collar
+    bool said_none[NET_MAX_PEERS];
+    struct { uint32_t tx, made, vis_worn, vis_refused, coat_worn, coat_refused, as_played, again; } st;
+} NHM;
 
 static bool nh_rides(int k, uint64_t now) {  // (netbump: friend slot k rides now)
     return k >= 0 && k < NET_MAX_PEERS && NHS.rx[k].at[0] && NHS.rx[k].player == NET.slot[k].p.player && now - NHS.rx[k].at[0] < NH_FRESH_MS;
@@ -96,31 +116,37 @@ static bool nh_any_left(const NhShared *s) {
 }
 static bool nh_orphans_left(const NhShared *s) {
     for (int i = 0; s && i < NH_ORPHANS; i++) if (s->orphan[i].pending) return true;
+    if (s && s == NHS.sh && NHM.sh && NHM.sh != s) return nh_orphans_left(NHM.sh);  // (s292 mane: the manes' mapping too; none made = as before)
     return false;
 }
 // create = made when not there (nethorse makes puppets); else opened only when an earlier copy of this process made it
 #ifndef _WIN32
 // (s292, Deck build fix) Linux: no named mapping (CreateFileMapping is Windows-only) and no hot-reload DLL copies to share
 // with, so the state is plain process memory, made once; "open an earlier copy's" finds none.
-static NhShared *nh_attach(bool create) {
-    static NhShared nh_mem; static bool nh_mem_init;
+// (s292 mane) which: 0 = the horses' state (as before), 1 = the manes' (nethorsemane)
+static NhShared *nh_attach_as(bool create, int which) {
+    static NhShared nh_mem[2]; static bool nh_mem_init[2];
+    which = which ? 1 : 0;
     if (!create) return NULL;
-    if (!nh_mem_init) {
-        memset(&nh_mem, 0, sizeof nh_mem);
-        nh_mem.magic = NH_MAGIC, nh_mem.size = sizeof nh_mem, nh_mem.self = (uint64_t)(uintptr_t)&nh_mem;
+    if (!nh_mem_init[which]) {
+        NhShared *m = &nh_mem[which];
+        memset(m, 0, sizeof *m);
+        m->magic = NH_MAGIC, m->size = sizeof *m, m->self = (uint64_t)(uintptr_t)m;
         for (int k = 0; k < NET_MAX_PEERS; k++) {
-            for (int p = 0; p < NH_PARTS; p++) nh_mem.part[k][p].hd = -1;
-            for (int p = 0; p < NH_POOL; p++) nh_mem.pool[k][p].hd = -1;
+            for (int p = 0; p < NH_PARTS; p++) m->part[k][p].hd = -1;
+            for (int p = 0; p < NH_POOL; p++) m->pool[k][p].hd = -1;
         }
-        for (int i = 0; i < NH_ORPHANS; i++) nh_mem.orphan[i].hd = -1;
-        nh_mem_init = true;
+        for (int i = 0; i < NH_ORPHANS; i++) m->orphan[i].hd = -1;
+        nh_mem_init[which] = true;
     }
-    return &nh_mem;
+    return &nh_mem[which];
 }
 #else
-static NhShared *nh_attach(bool create) {
+static NhShared *nh_attach_as(bool create, int which) {
     char nm[96];
-    snprintf(nm, sizeof nm, "Local\\sora_s289_nethorse_%lu_%u", (unsigned long)GetCurrentProcessId(), (unsigned)sizeof(NhShared));
+    if (which)  // (s292 mane: its own name; the horses' below is as before)
+        snprintf(nm, sizeof nm, "Local\\sora_s292_nethmane_%lu_%u", (unsigned long)GetCurrentProcessId(), (unsigned)sizeof(NhShared));
+    else snprintf(nm, sizeof nm, "Local\\sora_s289_nethorse_%lu_%u", (unsigned long)GetCurrentProcessId(), (unsigned)sizeof(NhShared));
     HANDLE h = create ? CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)sizeof(NhShared), nm)
                       : OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, nm);
     bool existed = !create || (h && GetLastError() == ERROR_ALREADY_EXISTS);
@@ -138,7 +164,7 @@ static NhShared *nh_attach(bool create) {
         if (first && first != s && VirtualQuery(first, &mi, sizeof mi) == sizeof mi && mi.State == MEM_COMMIT && mi.Type == MEM_MAPPED &&
             mi.AllocationBase == (void *)first && first->magic == NH_MAGIC && first->self == (uint64_t)(uintptr_t)first)
             UnmapViewOfFile(s), s = first;
-        if (nh_any_left(s)) NHS.purge = true, LOG("[net] horse: an earlier DLL copy's puppets / requests found: deleted at the next frame\n");
+        if (nh_any_left(s)) NHS.purge = true, LOG("[net] horse: an earlier DLL copy's %s / requests found: deleted at the next frame\n", which ? "mane puppets" : "puppets");
     } else if (create) {
         memset(s, 0, sizeof *s);
         s->magic = NH_MAGIC, s->size = sizeof *s, s->self = (uint64_t)(uintptr_t)s;
@@ -154,6 +180,7 @@ static NhShared *nh_attach(bool create) {
     return s;
 }
 #endif  // _WIN32
+static NhShared *nh_attach(bool create) { return nh_attach_as(create, 0); }
 static NhShared *nh_shared(void) {
     if (NHS.sh || NHS.sh_tried) return NHS.sh;
     NHS.sh_tried = true;
@@ -167,6 +194,9 @@ static void nh_old_copy_probe(void) {
     if (NHS.sh) return;
     NhShared *s = nh_attach(false);
     if (s) NHS.sh = s, NHS.sh_tried = true;
+    // (s292 mane) an earlier copy that ran nethorse here may have made mane puppets too: found = purged with the rest (NHS.purge)
+    NhShared *m = s && !NHM.sh ? nh_attach_as(false, 1) : NULL;
+    if (m) NHM.sh = m, NHM.sh_tried = true;
 }
 
 // ---- may we make puppets here? (rows, the overlay, horse.txt, the shared state) ----
@@ -215,11 +245,16 @@ static bool nh_handle_busy(const NhShared *s, int i) {
 static int nh_new_handle(NhShared *s, uint64_t now) {
     for (int k = 0; k < NH_HANDLES; k++) {
         int i = (int)(s->next_hd++ % NH_HANDLES);
-        if (nh_handle_busy(s, i) || (s->hd_free_at[i] && now - s->hd_free_at[i] < NH_HANDLE_REST_MS)) continue;
+        if (nh_handle_busy(s, i) || (s->hd_free_at[i] && (now < s->hd_free_at[i] || now - s->hd_free_at[i] < NH_HANDLE_REST_MS))) continue;  // (neon #3: UINT64_MAX = permanently retired)
         memset(&s->hd[i], 0, sizeof s->hd[i]);
         return i;
     }
     return -1;
+}
+static int nh_orphans_free(const NhShared *s) {  // (neon #3)
+    int n = 0;
+    for (int i = 0; i < NH_ORPHANS; i++) n += !s->orphan[i].pending;
+    return n;
 }
 static const char *nh_name_kept(NhShared *s, const char *name) {  // (a copy that stays: one per map entry)
     for (int i = 0; i < NH_MAP_N; i++)
@@ -232,6 +267,7 @@ static const char *nh_name_kept(NhShared *s, const char *name) {  // (a copy tha
 // (no params), x5 0, w6 1, s0 0 -> true when asked; its resources load on the game's threads, then the unit's state is 2
 static bool nh_request(NhPiece *p, const char *name, uint64_t now) {
     NhShared *s = NHS.sh;
+    if (nh_orphans_free(s) < 4) return false;  // (neon #3: keep orphan headroom before starting new requests)
     uint64_t cr = no_rd64(NOB.creator_p), ho = no_rd64(NOB.heap_p);
     cr = cr ? no_rd64(cr) : 0, ho = ho ? no_rd64(ho) : 0;
     uint64_t heap = ho ? no_rd64(ho + 0x28) : 0;
@@ -287,13 +323,18 @@ static void nh_delete(NhPiece *p) {
         for (int i = 0; i < NH_ORPHANS && !o; i++)
             if (!s->orphan[i].pending) o = &s->orphan[i];
         if (o) *o = *p, o->actor = 0, NHS.st.orphaned++;
-        // (no orphan slot left: its handle is kept busy by nobody now; the actor it makes would stay unmoved - logged)
-        else LOG("[net] horse: no orphan slot left for %s's request: it may stand unmoved once made\n", p->name);
+        else {  // (neon #3: permanently retire handle so it is never zeroed while BotW's loader holds &s->hd[hd])
+            if (p->hd >= 0 && p->hd < NH_HANDLES) s->hd_free_at[p->hd] = UINT64_MAX;
+            LOG("[net] horse: no orphan slot left for %s's request: handle retired, it may stand unmoved once made\n", p->name);
+        }
     }
     memset(p, 0, sizeof *p);
     p->hd = -1;
 }
-static void nh_orphans_update(uint64_t now) {
+// (s292 mane) the shared code below works on NHS.sh; the manes' mapping gets the same code with NHS.sh pointed at it a moment
+static NhShared *nh_mane_in(void) { NhShared *was = NHS.sh; NHS.sh = NHM.sh; return was; }
+static void nh_mane_out(NhShared *was) { NHS.sh = was; }
+static void nh_orphans_update1(uint64_t now) {
     for (int i = 0; i < NH_ORPHANS; i++) {
         NhPiece *q = &NHS.sh->orphan[i];
         if (!q->pending) continue;
@@ -308,6 +349,14 @@ static void nh_orphans_update(uint64_t now) {
         }
     }
 }
+static void nh_orphans_update(uint64_t now) {
+    nh_orphans_update1(now);
+    if (NHM.sh && NHS.sh && NHM.sh != NHS.sh) {  // (s292 mane: none made = as before)
+        NhShared *was = nh_mane_in();
+        nh_orphans_update1(now);
+        nh_mane_out(was);
+    }
+}
 // his piece he stopped using: to his pool, out of sight (PR pool_piece); a full pool: its oldest goes
 static void nh_pool_piece(int k, NhPiece *p, const float L[3]) {
     if (!p->pending && !(p->actor && no_alive(p->actor, p->unit, p->id))) { memset(p, 0, sizeof *p), p->hd = -1; return; }
@@ -315,7 +364,12 @@ static void nh_pool_piece(int k, NhPiece *p, const float L[3]) {
     NhPiece *slot = NULL;
     for (int i = 0; i < NH_POOL && !slot; i++)
         if (!NHS.sh->pool[k][i].actor && !NHS.sh->pool[k][i].pending) slot = &NHS.sh->pool[k][i];
-    if (!slot) slot = &NHS.sh->pool[k][0], nh_delete(slot);
+    if (!slot) {  // (neon #3: prefer evicting a non-pending pool entry over creating an orphan)
+        for (int i = 0; i < NH_POOL && !slot; i++)
+            if (!NHS.sh->pool[k][i].pending) slot = &NHS.sh->pool[k][i];
+        if (!slot) slot = &NHS.sh->pool[k][0];
+        nh_delete(slot);
+    }
     *slot = *p;
     memset(p, 0, sizeof *p), p->hd = -1;
     NHS.st.pooled++;
@@ -352,7 +406,9 @@ static bool nh_piece_update(int k, NhPiece *p, const char *want, const float L[3
     }
     snprintf(p->name, sizeof p->name, "%s", want);
     if (p->actor && !no_alive(p->actor, p->unit, p->id)) {
-        if (g_net_horse_log) LOG("[net] horse: the game removed %s's %s: made again\n", who, want);
+        // (s292 kills, item 5: "made again" only when it is asked for now; the nethorsefar back-off said "asked for again in N s" already)
+        if (g_net_horse_log && may_ask) LOG("[net] horse: the game removed %s's %s: made again\n", who, want);
+        else if (g_net_horse_log && !(g_net_horse_far > 0)) LOG("[net] horse: the game removed %s's %s: made again once this game may ask (loading / settling)\n", who, want);
         p->actor = 0, p->fails = 0, NHS.st.removed++;
     }
     if (!want[0] || p->actor) return false;
@@ -373,15 +429,30 @@ static bool nh_piece_update(int k, NhPiece *p, const char *want, const float L[3
 }
 
 // every puppet goes (the key off, the room over, an earlier DLL copy's)
-static void nh_purge(void) {
+static int nh_purge1(void) {
     NhShared *s = NHS.sh;
-    if (!s) return;
+    if (!s) return 0;
     int n = 0;
     for (int k = 0; k < NET_MAX_PEERS; k++) {
         for (int p = 0; p < NH_PARTS; p++) n += s->part[k][p].actor || s->part[k][p].pending, nh_delete(&s->part[k][p]);
         for (int p = 0; p < NH_POOL; p++) n += s->pool[k][p].actor || s->pool[k][p].pending, nh_delete(&s->pool[k][p]);
         s->who[k] = 0;
     }
+    return n;
+}
+// (s292 mane) the manes' mapping alone (nethorsemane 0) / with the rest
+static int nh_purge_manes(void) {
+    if (!NHM.sh || !NHS.sh || NHM.sh == NHS.sh) return 0;
+    NhShared *was = nh_mane_in();
+    int n = nh_purge1();
+    nh_mane_out(was);
+    memset(NHM.vis, 0, sizeof NHM.vis), memset(NHM.cfr, 0, sizeof NHM.cfr), memset(NHM.mcoat, 0, sizeof NHM.mcoat);
+    return n;
+}
+static void nh_purge(void) {
+    int n = nh_purge1();
+    if (!NHS.sh) return;
+    n += nh_purge_manes();  // (none made: 0, as before)
     if (n && g_net_horse_log) LOG("[net] horse: %d puppets / requests gone\n", n);
 }
 
@@ -430,6 +501,39 @@ static void nh_coat_read(uint64_t a) {
     }
     NHS.hcoat = c;
 }
+// (s292 mane, nethorsemane 1) an actor link (BotW 1.9.0 0x7101517e0c, VERIFIED static: +0 its handle, +8 the id it expects; the
+// handle's +0x40 id, +0x48 the actor) -> its actor, 0 = none / gone / dead (+0x64 = 3)
+static uint64_t nh_link_actor(uint64_t link) {
+    uint64_t hp = no_rd64(link);
+    int32_t id = (int32_t)no_rd32(link + 8);
+    if (!NO_VALID(hp) || id == -1 || (int32_t)no_rd32(hp + 0x40) != id) return 0;
+    uint64_t a = no_rd64(hp + 0x48);
+    return NO_VALID(a) && no_rd8(a + 0x64) != 3 ? a : 0;
+}
+// our horse h's mane (the one it shows), Foot_Visibility frame, Horseshoe frame -> NHM.hmane / hfoot / hshoe (0 = not known)
+static void nh_mane_read(uint64_t h) {
+    uint64_t m = nh_link_actor(h + NH_MANE_LINK), r = nh_link_actor(h + NH_MANE_RLINK);
+    const char *mn = m ? NOB.api->actor_name(m) : NULL, *rn = r ? NOB.api->actor_name(r) : NULL;
+    bool mok = nh_mane_byte(mn) != 0, rok = nh_mane_byte(rn) != 0;
+    bool maw = mok && !(no_rd32(m + 0x74) & 0x3c00), raw = rok && !(no_rd32(r + 0x74) & 0x3c00);  // (GUESS: no sleep reason = shown)
+    int pick = nh_mane_pick(mok, maw, rok, raw);
+    uint64_t ma = pick == 0 ? m : pick == 1 ? r : 0;
+    NHM.hmane = pick == 0 ? nh_mane_byte(mn) : pick == 1 ? nh_mane_byte(rn) : 0;
+    char s3[NET_OBJS_AS], s4[NET_OBJS_AS], s5[NET_OBJS_AS];
+    no_playing_in(h, NH_SHOE_SLOT, s3), no_playing_in(h, NH_COAT_SLOT, s4), no_playing_in(h, NH_FOOT_SLOT, s5);
+    int32_t b7c = (int32_t)no_rd32(h + NH_FOOT_OFF);
+    uint16_t b74 = (uint16_t)no_rd32(h + NH_FLAGS_OFF);
+    NHM.hfoot = nh_foot_byte(s5, nh_coat_family(s4), b7c);
+    NHM.hshoe = nh_shoe_byte(s3, b74);
+    if (g_net_horse_log && (NHM.said_for != h || NHM.said[0] != NHM.hmane || NHM.said[1] != NHM.hfoot || NHM.said[2] != NHM.hshoe)) {
+        NHM.said_for = h, NHM.said[0] = NHM.hmane, NHM.said[1] = NHM.hfoot, NHM.said[2] = NHM.hshoe;
+        LOG("[net] horse: our horse's mane %s (main %s%s, reduction %s%s), Foot_Visibility frame %d (slot 5 %s, +%#x = %d), Horseshoe frame %d "
+            "(slot 3 %s, +%#x = %#x): they go to the room\n", ma ? NOB.api->actor_name(ma) : "none", mn ? mn : "-", mok ? (maw ? " awake" : " asleep") : "",
+            rn ? rn : "-", rok ? (raw ? " awake" : " asleep") : "", nh_vis_frame(NHM.hfoot), s5[0] ? s5 : "-", NH_FOOT_OFF, (int)b7c,
+            nh_vis_frame(NHM.hshoe), s3[0] ? s3 : "-", NH_FLAGS_OFF, (unsigned)b74);
+        if (ma) nh_slots_say(ma, "our horse's mane", false);
+    }
+}
 static void nh_look(uint64_t la, uint64_t now) {
     NHS.look_at = now + NH_LOOK_MS;
     NHS.horse = 0, NHS.tack[0] = NHS.tack[1] = 0;
@@ -449,6 +553,7 @@ static void nh_look(uint64_t la, uint64_t now) {
     NHS.hunit = no_rd64(NHS.horse + 0x68), NHS.hid = no_rd32(NHS.horse + 0x60);
     if (g_net_horse_coat) nh_coat_read(NHS.horse);  // (s291 horsefix)
     nh_slots_say(NHS.horse, "our horse", true);      // (s291 coat: nethorselog 1, once per horse)
+    if (g_net_horse_mane && NOB.as_ok) nh_mane_read(NHS.horse);  // (s292 mane)
     for (int i = 0; i < n; i++) {
         uint64_t a = g_no_act[i];
         float m[12];
@@ -486,6 +591,7 @@ static void nh_sample(NetObjRec *r, int *n, int *pk, bool anyone, uint64_t now) 
         o->h = nh_crc32(NOB.api->actor_name(a));
         if (!part && NOB.as_ok) no_playing(a, o->as);
         if (!part && g_net_horse_coat) o->coat = NHS.hcoat;  // (s291 horsefix: else 0, as before)
+        if (!part && g_net_horse_mane) o->mane = NHM.hmane, o->foot = NHM.hfoot, o->shoe = NHM.hshoe, NHM.st.tx++;  // (s292 mane: else 0, as before)
         NHS.st.tx_rec++;
         if (++*n == NET_OBJS_N) no_flush(r, n, pk);
     }
@@ -501,6 +607,7 @@ static void nh_recv(int k, const NetObjRec *r, uint64_t now) {
     NHS.rx[k].h[part] = r->h, NHS.rx[k].at[part] = now ? now : 1;
     nm_ring_push(&NHS.rx[k].ring[part], now, r->m);
     if (!part) memcpy(NHS.rx[k].as, r->as, sizeof NHS.rx[k].as), NHS.rx[k].coat = r->coat;
+    if (!part) NHM.rx[k].mane = r->mane, NHM.rx[k].foot = r->foot, NHM.rx[k].shoe = r->shoe;  // (s292 mane: kept, used with nethorsemane 1 only)
     if (!part && g_net_horse_log && !NHS.rx[k].said) {
         const char *on = nh_map_find(&NHS.map, r->h);
         LOG("[net] horse: %s rides (%s, AS %s)\n", NET.slot[k].p.name[0] ? NET.slot[k].p.name : "a friend", on ? on : "a horse not in horse.txt / not loaded yet", r->as[0] ? r->as : "-");
@@ -554,16 +661,117 @@ static void nh_coat_wear(int k, NhPiece *p, uint64_t now, const char *who) {
     uint8_t c = NHS.rx[k].coat;
     char nm[16];
     if (!nh_coat_name(c, nm) || no_rd8(p->actor + 0x64) != 1) return;
-    if (NHS.coat[k].actor == p->actor && NHS.coat[k].coat == c) return;  // (wears it)
-    if (NHS.coat[k].actor != p->actor || NHS.coat[k].tried != c) NHS.coat[k].fails = 0, NHS.coat[k].retry_at = 0, NHS.coat[k].coat = 0;  // (a new try)
+    // (s292 mane: the actor's id too: a puppet made again at the same address is a new one that wears nothing yet)
+    bool same = NHS.coat[k].actor == p->actor && NHS.coat[k].id == p->id;
+    if (same && NHS.coat[k].coat == c) return;  // (wears it)
+    if (!same || NHS.coat[k].tried != c) NHS.coat[k].fails = 0, NHS.coat[k].retry_at = 0, NHS.coat[k].coat = 0;  // (a new try)
     if (NHS.coat[k].fails >= NH_FAILS || now < NHS.coat[k].retry_at) return;
     bool ok = no_play_as_in(p->actor, nm, false, NH_COAT_SLOT);
-    NHS.coat[k].actor = p->actor, NHS.coat[k].tried = c;
+    // (s292 rdoc, nethorsecoatfr 1) then its frame, as the Horse sets its own right after its Collar AS (the clip's StartFrame
+    // alone does not hold it there: s292 RenderDoc lab, see recon/s292/S292_HELPER_RDOC.md)
+    int fr = ok && g_net_horse_coatfr ? nh_coat_frame(c) : -1;
+    bool fset = fr >= 0 && no_as_set_frame(p->actor, 0, NH_COAT_SLOT, (float)fr);
+    NHS.coat[k].actor = p->actor, NHS.coat[k].id = p->id, NHS.coat[k].tried = c;
     if (ok) NHS.coat[k].coat = c, NHS.coat[k].fails = 0;
     else NHS.coat[k].fails++, NHS.coat[k].retry_at = now + NH_RETRY_MS;
     if (g_net_horse_log && (ok || NHS.coat[k].fails == 1 || NHS.coat[k].fails >= NH_FAILS))
-        LOG("[net] horse: %s's horse puppet %s %s (AS in slot %d)%s\n", who, ok ? "wears coat" : "could NOT wear coat", nm, NH_COAT_SLOT,
-            ok ? "" : NHS.coat[k].fails >= NH_FAILS ? ": not asked again (no Coat_* AS in its pack? the s291 horse_bake.py makes them)" : ": asked again later");
+        LOG("[net] horse: %s's horse puppet %s %s (AS in slot %d)%s%s\n", who, ok ? "wears coat" : "could NOT wear coat", nm, NH_COAT_SLOT,
+            ok ? "" : NHS.coat[k].fails >= NH_FAILS ? ": not asked again (no Coat_* AS in its pack? the s291 horse_bake.py makes them)" : ": asked again later",
+            !ok || !g_net_horse_coatfr ? "" : fset ? ", frame set" : ", frame NOT set (not 1.9.0's AS code?)");
+}
+
+// (s292 mane, nethorsemane 1) his horse puppet p: Foot_Visibility in slot 5 and Horseshoe in slot 3 at his frames (the bake's
+// verbatim copies of the horse's own AS: an older bake has none -> refused, asked again NH_RETRY_MS later, NH_FAILS times), and
+// (nethorsecoat 1 + nethorsecoatfr 1) the coat frame set again every NH_REASSERT_MS
+static void nh_horse_extras(int k, NhPiece *p, uint64_t now, const char *who) {
+    if (no_rd8(p->actor + 0x64) != 1) return;
+    int ff = nh_vis_frame(NHM.rx[k].foot), sf = nh_vis_frame(NHM.rx[k].shoe);
+    uint16_t what = (uint16_t)(NHM.rx[k].foot << 8 | NHM.rx[k].shoe);
+    int due = ff >= 0 || sf >= 0 ? nh_wear_due(&NHM.vis[k], p->actor, p->id, what, now, NH_FAILS) : 0;
+    if (due) {
+        bool ok = true, fs = true;
+        if (ff >= 0) {
+            if (due == 2) ok = no_play_as_in(p->actor, "Foot_Visibility", false, NH_FOOT_SLOT);
+            fs = ok && no_as_set_frame(p->actor, 0, NH_FOOT_SLOT, (float)ff);
+        }
+        if (sf >= 0) {
+            bool ok2 = due == 2 ? no_play_as_in(p->actor, "Horseshoe", false, NH_SHOE_SLOT) : true;
+            fs = fs && ok2 && no_as_set_frame(p->actor, 0, NH_SHOE_SLOT, (float)sf);
+            ok = ok && ok2;
+        }
+        nh_wear_done(&NHM.vis[k], ok, now, NH_RETRY_MS);
+        if (due == 1) NHM.st.again++;
+        else if (ok) NHM.st.vis_worn++;
+        else NHM.st.vis_refused++;
+        if (due == 2 && g_net_horse_log && (ok || NHM.vis[k].fails == 1 || NHM.vis[k].fails >= NH_FAILS))
+            LOG("[net] horse: %s's horse puppet %s Foot_Visibility frame %d (slot 5) + Horseshoe frame %d (slot 3)%s%s\n", who,
+                ok ? "wears" : "could NOT wear", ff, sf, ok ? (fs ? ", frames set" : ", frames NOT set (not 1.9.0's AS code?)") : "",
+                ok ? "" : NHM.vis[k].fails >= NH_FAILS ? ": not asked again (no such AS in its pack? the s292 horse_bake.py adds them)" : ": asked again later");
+    }
+    int cf = g_net_horse_coat && g_net_horse_coatfr && NHS.coat[k].coat && NHS.coat[k].actor == p->actor && NHS.coat[k].id == p->id ? nh_coat_frame(NHS.coat[k].coat) : -1;
+    int cd = cf >= 0 ? nh_wear_due(&NHM.cfr[k], p->actor, p->id, NHS.coat[k].coat, now, 1) : 0;
+    if (cd == 2) nh_wear_done(&NHM.cfr[k], true, now, NH_RETRY_MS);  // (just worn: nh_coat_wear set its frame)
+    else if (cd == 1) nh_wear_done(&NHM.cfr[k], no_as_set_frame(p->actor, 0, NH_COAT_SLOT, (float)cf), now, NH_RETRY_MS), NHM.st.again++;
+}
+// (s292 mane, nethorsemane 1) his mane puppet m (by his horse puppet h): the mane's collar AS by his coat's family in slot 1, at
+// his coat frame (the mane copies the horse's slot-4 frame in BotW, 0x71014a21dc; both anims have 30 frames: the same frame)
+static void nh_mane_coat(int k, NhPiece *m, uint64_t now, const char *who) {
+    uint8_t c = NHS.rx[k].coat;
+    char nm[16];
+    if (!nh_mane_coat_name(c, nm) || no_rd8(m->actor + 0x64) != 1) return;
+    int due = nh_wear_due(&NHM.mcoat[k], m->actor, m->id, c, now, NH_FAILS), fr = nh_coat_frame(c);
+    if (!due) return;
+    bool ok = due == 1 || no_play_as_in(m->actor, nm, false, NH_MANE_COAT_SLOT);
+    bool fs = ok && fr >= 0 && no_as_set_frame(m->actor, 0, NH_MANE_COAT_SLOT, (float)fr);
+    nh_wear_done(&NHM.mcoat[k], ok, now, NH_RETRY_MS);
+    if (due == 1) { NHM.st.again++; return; }
+    if (ok) NHM.st.coat_worn++;
+    else NHM.st.coat_refused++;
+    if (g_net_horse_log && (ok || NHM.mcoat[k].fails == 1 || NHM.mcoat[k].fails >= NH_FAILS))
+        LOG("[net] horse: %s's mane puppet %s %s frame %d (slot %d)%s\n", who, ok ? "wears" : "could NOT wear", nm, fr, NH_MANE_COAT_SLOT,
+            ok ? (fs ? ", frame set" : ", frame NOT set") : NHM.mcoat[k].fails >= NH_FAILS ? ": not asked again" : ": asked again later");
+}
+// (s292 mane, nethorsemane 1; called for every friend slot each frame, after his horse) his mane puppet: wanted while his horse
+// puppet stands (show) and his record names a mane the bake has; else to his mane pool. hplayed = his horse puppet's AS was
+// played this frame (the mane plays it again with it: the same frame 0)
+static void nh_mane_frame(int k, bool show, const float L[3], uint64_t now, const char *who, bool may_ask, bool hplayed) {
+    NhPiece *hp = &NHS.sh->part[k][0];
+    const char *mn = g_net_horse_mane && show && hp->actor ? nh_mane_name(NHM.rx[k].mane) : NULL;
+    const char *want = mn ? nh_map_find(&NHS.map, nh_crc32(mn)) : NULL;
+    if (mn && !want && !NHM.said_none[k] && g_net_horse_log) NHM.said_none[k] = true, LOG("[net] horse: %s's mane %s has no puppet in horse.txt (an older bake)\n", who, mn);
+    if (!want) want = "";
+    if (!NHM.sh) {
+        if (!want[0] || NHM.sh_tried) return;
+        NHM.sh_tried = true;
+        NHM.sh = nh_attach_as(true, 1);
+        if (!NHM.sh) return;
+    }
+    const NetPeerSlot *sl = &NET.slot[k];
+    NhShared *was = nh_mane_in(), *s = NHM.sh;
+    if (s->who[k] && (!sl->used || sl->p.player != s->who[k])) {  // (he left: his mane pieces go)
+        nh_delete(&s->part[k][0]);
+        for (int p = 0; p < NH_POOL; p++) nh_delete(&s->pool[k][p]);
+    }
+    s->who[k] = sl->used ? sl->p.player : 0;
+    NhPiece *m = &s->part[k][0];
+    uint32_t made = NHS.st.made;
+    bool fresh = nh_piece_update(k, m, want, L, now, who, may_ask && hp->actor);
+    NHM.st.made += NHS.st.made - made;
+    if (m->actor && hp->actor) {
+        float mx[12];
+        if (nm_ring_at(&NHS.rx[k].ring[0], now - NET_INTERP_MS, mx)) no_call(NOB.set_mtx, m->actor, mx);
+        const char *as = NHS.rx[k].as;
+        if (as[0] && (fresh || hplayed || strcmp(m->as, as)) && no_rd8(m->actor + 0x64) == 1) {
+            bool ok = no_play_as(m->actor, as, true);
+            snprintf(m->as, sizeof m->as, "%s", as);
+            NHM.st.as_played += ok;
+            if (ok && fresh && !hplayed && no_rd8(hp->actor + 0x64) == 1) no_play_as(hp->actor, as, true);  // (his horse puppet from frame 0 with it)
+            if (g_net_horse_log > 1 || (g_net_horse_log && !ok)) LOG("[net] horse: %s's mane AS %s %s\n", who, as, ok ? "played" : "NOT played");
+        }
+        nh_mane_coat(k, m, now, who);
+        if (g_net_horse_log && m->as[0]) nh_slots_say(m->actor, "his mane puppet", false);
+    }
+    nh_mane_out(was);
 }
 
 // ---- every frame (nethorse 1): his puppets where his are ----
@@ -573,9 +781,21 @@ static void nh_frame(const float L[3], uint64_t now) {
     nh_orphans_update(now);
     bool may_ask = nh_settle(L, now);
     nh_pool_update(L, now);
+    if (NHM.sh && NHM.sh != s) {  // (s292 mane: key 0 = its puppets go; else its pool as the horses'. None made: nothing)
+        if (NHM.purge) {
+            int n = nh_purge_manes();
+            NHM.purge = false;
+            if (g_net_horse_log) LOG("[net] horse: nethorsemane 0: %d mane puppets / requests gone\n", n);
+        } else if (g_net_horse_mane) {
+            NhShared *was = nh_mane_in();
+            nh_pool_update(L, now);
+            nh_mane_out(was);
+        }
+    }
     for (int k = 0; k < NET_MAX_PEERS; k++) {
         const NetPeerSlot *sl = &NET.slot[k];
         const char *who = sl->p.name[0] ? sl->p.name : "a friend";
+        bool hplayed = false;  // (s292 mane)
         if (s->who[k] && (!sl->used || sl->p.player != s->who[k])) {  // (he left: his pieces and pool go; PR drop(left))
             for (int p = 0; p < NH_PARTS; p++) nh_delete(&s->part[k][p]);
             for (int p = 0; p < NH_POOL; p++) nh_delete(&s->pool[k][p]);
@@ -623,12 +843,15 @@ static void nh_frame(const float L[3], uint64_t now) {
                 bool ok = no_play_as(p->actor, as, true);
                 snprintf(p->as, sizeof p->as, "%s", as);
                 NHS.st.as_played += ok;
+                hplayed = ok;  // (s292 mane: part 0 only here)
                 if (g_net_horse_log > 1 || (g_net_horse_log && !ok)) LOG("[net] horse: %s's horse AS %s %s\n", who, as, ok ? "played" : "NOT played");
             }
             if (!part && g_net_horse_coat) nh_coat_wear(k, p, now, who);  // (s291 horsefix)
+            if (!part && g_net_horse_mane) nh_horse_extras(k, p, now, who);  // (s292 mane)
             // (s291 coat: nethorselog 1, once per puppet: after its first coat try / its first AS)
             if (!part && g_net_horse_log && (g_net_horse_coat ? NHS.coat[k].actor == p->actor : p->as[0] != 0)) nh_slots_say(p->actor, "his horse puppet", false);
         }
+        if (g_net_horse_mane) nh_mane_frame(k, here && !toofar, L, now, who, may_ask, hplayed);  // (s292 mane, after his horse puppet)
     }
 }
 
@@ -654,6 +877,8 @@ static void nh_rx_prune(void) {
         if (g_net_horse_log && NHS.rx[k].at[0]) LOG("[net] horse: friend slot %d (player %u) gone: his horse records forgotten\n", k, NHS.rx[k].player);
         memset(&NHS.rx[k], 0, sizeof NHS.rx[k]), memset(&NHS.coat[k], 0, sizeof NHS.coat[k]);
         memset(NHS.rm[k], 0, sizeof NHS.rm[k]), NHS.toofar[k] = false;  // (nethorsefar: the next friend there starts with no wait)
+        memset(&NHM.rx[k], 0, sizeof NHM.rx[k]), NHM.said_none[k] = false;  // (s292 mane)
+        memset(&NHM.vis[k], 0, sizeof NHM.vis[k]), memset(&NHM.cfr[k], 0, sizeof NHM.cfr[k]), memset(&NHM.mcoat[k], 0, sizeof NHM.mcoat[k]);
     }
 }
 
@@ -692,5 +917,32 @@ static void nh_diag(void) {
         LOG("[net] horse:   slot %d (player %u): horse %s %#x, AS %s, coat %s%s, last record %llu ms ago%s\n", k, NHS.rx[k].player, on ? on : "?",
             NHS.rx[k].h[0], NHS.rx[k].as[0] ? NHS.rx[k].as : "-", cn[0] ? cn : "-", !cn[0] ? "" : worn ? " (worn)" : " (not worn)",
             (unsigned long long)(GetTickCount64() - NHS.rx[k].at[0]), NHS.sh && NHS.sh->part[k][0].actor ? " (puppet shown)" : "");
+        if (g_net_horse_mane || NHM.sh) {  // (s292 mane)
+            const char *mn = nh_mane_name(NHM.rx[k].mane);
+            const NhPiece *mp = NHM.sh ? &NHM.sh->part[k][0] : NULL;
+            LOG("[net] horse:     his mane %s (%s), Foot_Visibility frame %d, Horseshoe frame %d (%s)\n", mn ? mn : "-",
+                mp && mp->actor ? "puppet shown" : mp && mp->pending ? "puppet being made" : "no puppet", nh_vis_frame(NHM.rx[k].foot),
+                nh_vis_frame(NHM.rx[k].shoe), NHM.vis[k].worn ? "worn" : "not worn");
+        }
     }
+    if (g_net_horse_mane || NHM.sh)
+        LOG("[net] horse: nethorsemane %s: sent %u records with them; mane puppets made %u, AS played on them %u; slots 3 + 5 worn %u (refused %u), "
+            "mane collar worn %u (refused %u), frames set again %u (every %d ms)%s\n", g_net_horse_mane ? "on" : "OFF", NHM.st.tx, NHM.st.made,
+            NHM.st.as_played, NHM.st.vis_worn, NHM.st.vis_refused, NHM.st.coat_worn, NHM.st.coat_refused, NHM.st.again, NH_REASSERT_MS,
+            NOB.play_as == NO_PLAY_AS_190 ? "" : " (not 1.9.0's AS code: no frames set)");
+}
+
+// (s292 mane) live "set nethorsemane 0|1" (sora_net_objs.h net_objs_live_set): one line when it changes
+static void nh_mane_key(int v) {
+    if (g_net_horse_mane == (v != 0)) return;
+    g_net_horse_mane = v != 0;
+    if (!g_net_horse_mane) {
+        if (NHM.sh) NHM.purge = true;
+        memset(NHM.vis, 0, sizeof NHM.vis), memset(NHM.cfr, 0, sizeof NHM.cfr), memset(NHM.mcoat, 0, sizeof NHM.mcoat), NHM.said_for = 0;
+        LOG("[net] horse mane 0 (off: no mane / foot / horseshoe sent; a friend's mane puppets go%s)\n",
+            " and his horse puppet keeps its slots 3 + 5 until it is made again");
+    } else
+        LOG("[net] horse mane 1 (our horse's mane, Foot_Visibility + Horseshoe frames go with it; a friend's horse puppet plays them in "
+            "slots 5 + 3 and gets a mane puppet, OnlineHorse_Horse_Link_Mane_XX, with the mane's collar at his coat frame%s)\n",
+            g_net_horse_coat ? "" : "; his coat needs nethorsecoat 1 on both sides");
 }

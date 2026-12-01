@@ -29,6 +29,7 @@
 enum { NET_HELLO = 1, NET_SNAP = 2, NET_BYE = 3, NET_EDMG = 4, NET_ESYNC = 5, NET_FIRE = 6, NET_AREA = 7, NET_REACT = 8, NET_KILLS = 9, NET_WARP = 10, NET_DUEL = 11, NET_GEAR = 12 };  // (s191: AREA, s194: REACT, s196: KILLS, s269: WARP, s272: DUEL, s289: GEAR, no NET_VERSION change: see the end of this file)
 enum { NET_LOOT = 13, NET_WORLD = 14 };  // (s289 loot: the room's loot list, layout at the end of this file; s290 networld: NET_WORLD = the room's world flags, `set networld`, layout after the NET_LOOT block; no NET_VERSION change)
 enum { NET_OBJS = 17, NET_OBJEV = 18 };  // (s289 objs: map objects that move / break the same for everyone, sora_net_objs.h; layouts at the end of this file, no NET_VERSION change)
+enum { NET_STORY = 19, NET_RTIME = 20 };  // (s292 mpcore: the UDP room's story + room time, sora_net_udp.h; layouts at the end of this file. UDP rooms only: a Melty room never carries them; no NET_VERSION change)
 // (s269 warpcore, co-op item 4) NET_WARP sizes (the packet is at the end of this file; net_unpack_ex checks them)
 enum { NWO_ASK = 1, NWO_SPOT = 2, NWO_NOTE = 3 };
 #define NET_WARP_HEAD (NET_HDR + 6)        // 13: op, target player, u32 nonce (= ASK / NOTE)
@@ -57,6 +58,7 @@ enum { NF_WEAPON = 1, NF_AIR = 2, NF_GHOST = 4, NF_GUARD = 8, NF_DEAD = 16, NF_L
 // the SNAP's party part (only with NF_BONEPOSE): Link's joints the sender's rag_retarget bent Sora onto, in the model space of
 // THIS SNAP (relative to its feet, RotY(its yaw), KH cm; x left, y up, z forward) + Link's Head axes, + the base motion.
 #define NET_BONE_J 24
+#define NET_BONE_CLOCK_MAX 6553.5f  // (s293 mpsec5 F1) the bone block's clock: 0..this (= the SNAP clock's u16 / 10 range)
 #define NET_BONE_SIZE (2 + 4 + NET_BONE_J * 6 + 12)  // u16 slot, f32 clock, 24 x 3 x i16 mm, 2 x 3 x i16 axes x 32767 = 162
 // the Link.sbfres bone ids of the 24 joints, wire order (sora_ragmap*.h LINK_J_*: every joint the Sora / Roxas / Mickey maps
 // read, + SPINE_2 = the pelvis fallback)
@@ -172,9 +174,14 @@ static inline void net_wf(uint8_t *p, float f) {
     uint32_t v; memcpy(&v, &f, 4);
     p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24);
 }
+// (s293 mpsec5 F1 sweep) every f32 read off the wire: |x| > 1e6 (or NaN / Inf) comes back NaN, so the reader's own
+// isfinite / range test refuses it. 1e6 u = far past any place, angle, clock or matrix entry the game sends (BotW's map is
+// about +-6000 u; the bone clock has its own tighter bound below); a finite value up to 1e6 keeps every later difference /
+// product / sum of two finite (1e6 - -1e6 = 2e6, x 1e6 = 2e12: float max 3.4e38). Shared with Melty (NET_VERSION 12)
+#define NET_F_MAX 1e6f
 static inline float net_rf(const uint8_t *p) {
     uint32_t v = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-    float f; memcpy(&f, &v, 4); return f;
+    float f; memcpy(&f, &v, 4); return fabsf(f) <= NET_F_MAX ? f : NAN;
 }
 static inline uint16_t net_yaw_enc(float yaw) {
     double t = fmod((double)yaw, NET_TWO_PI);
@@ -259,6 +266,9 @@ static inline uint8_t net_scale_enc(float s) {
     return t < 1.0 ? 1 : t >= 255.0 ? 255 : (uint8_t)t;
 }
 #define NET_GAIN_MAX 4.0f  // (mp2) the most any local sfx sends is ~2 (g_fmse_vol / 100); the byte reaches 26.9
+// (s298, review 3 S3) a sane fx scale: every fx event we send is at to_u = 0.01 * g_k (g_k 1 by default, the ini's "k"), so 0.1
+// = g_k 10; the byte reaches 26.9 (2690 times the normal size)
+#define NET_FX_SCALE_MAX 0.1f
 static inline float net_scale_dec(uint8_t b) { return b ? (float)exp2((b - 160) / 20.0) : 0.0f; }
 
 static inline int net_hdr(uint8_t *out, int type, uint8_t player, uint16_t seq) {
@@ -407,6 +417,27 @@ static inline bool net_shots_body_ok(int t, const uint8_t *p, int n);
 // (mp4) pa[NET_HELLO_PEERS] / *npa get a HELLO's peer list (entries with ip 0 or port 0 are dropped); NULL = not wanted
 static inline bool net_loot_body_ok(const uint8_t *p, int n);  // (s289 loot: NET_LOOT's op / counts / names / exact size, at the end of this file)
 static inline bool net_world_body_ok(const uint8_t *p, int n);  // (s290 networld: NET_WORLD's op / counts / pages / exact size, after the NET_LOOT block)
+static inline bool net_story_body_ok(int t, const uint8_t *p, int n);  // (s292 mpcore: NET_STORY / NET_RTIME op + exact size, at the end of this file)
+// (s292 mpsec2, review L7) a player's name as the game shows / logs it: whole UTF-8 characters only (a cut or invalid one is
+// dropped, never half of it), no control characters (< 0x20, 0x7f), at most cap - 1 bytes, cut on a character boundary.
+// The same rule as Melty's cleanName (runtime/melty/sora_melty.cpp), so both paths give the plate / HUD the same text.
+// (s292 mpsec before: control bytes became '?', stray / cut UTF-8 bytes were kept.)
+static inline int net_name_clean(char *out, int cap, const uint8_t *in, int n) {
+    int o = 0;
+    if (!out || cap < 1) return 0;
+    for (int i = 0; in && i < n && in[i];) {
+        uint8_t c = in[i];
+        int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        bool ok = len && i + len <= n && !(len == 1 && (c < 0x20 || c == 0x7f));
+        for (int k = 1; ok && k < len; k++) ok = (in[i + k] & 0xC0) == 0x80;
+        if (!ok) { i++; continue; }
+        if (o + len > cap - 1) break;
+        memcpy(out + o, in + i, (size_t)len);
+        o += len, i += len;
+    }
+    out[o] = 0;
+    return o;
+}
 static inline bool net_unpack_ex(const uint8_t *in, int len, int *type, uint8_t *player, uint16_t *seq, NetSnap *snap,
                                  char name[NET_NAME_MAX + 1], NetAddr *pa, int *npa) {
     if (npa) *npa = 0;
@@ -443,6 +474,7 @@ static inline bool net_unpack_ex(const uint8_t *in, int len, int *type, uint8_t 
                 v->yaw = net_yaw_dec(net_r16(q + 16));
                 v->scale = net_scale_dec(q[18]);
                 if (v->kind == 1 && v->scale > NET_GAIN_MAX) v->scale = NET_GAIN_MAX;  // (mp2: a sane sfx gain)
+                if (v->kind == 0 && v->scale > NET_FX_SCALE_MAX) v->scale = NET_FX_SCALE_MAX;  // (s298 S3: a sane fx scale)
             }
             snap->nmv = (uint8_t)nmv;
             for (int e = 0; e < nmv; e++, q += NET_MV_SIZE) {
@@ -484,6 +516,10 @@ static inline bool net_unpack_ex(const uint8_t *in, int len, int *type, uint8_t 
                 for (int i = 0; i < 3; i++, q += 2) b->hu[i] = (float)(int16_t)net_r16(q) / 32767.0f;
                 for (int i = 0; i < 3; i++, q += 2) b->hl[i] = (float)(int16_t)net_r16(q) / 32767.0f;
                 if (!isfinite(b->clock)) return false;  // a non-finite clock = a bad packet
+                // (s293 mpsec5 F1) the clock in the SNAP clock's own range (net_clock_enc: 0..6553.5 KH frames): two blocks of
+                // -3e38 / +3e38 made peer_sample's difference Inf -> NaN -> pose_sample's frame index INT_MIN. Out of range =
+                // the block alone goes (the sender skips a bad block the same way, sora.c), the packet stays
+                if (!(b->clock >= 0 && b->clock <= NET_BONE_CLOCK_MAX)) snap->flags &= (uint16_t)~NF_BONES, memset(b, 0, sizeof *b);
                 // no NF_BONEPOSE = the block means nothing (ignored, packet kept)
                 if (!(snap->flags & NF_BONEPOSE)) snap->flags &= (uint16_t)~NF_BONES, memset(b, 0, sizeof *b);
             }
@@ -497,7 +533,7 @@ static inline bool net_unpack_ex(const uint8_t *in, int len, int *type, uint8_t 
                 for (int i = 0; i < 3; i++) if (fabsf(snap->mv[e].pos[i]) > 1e6f) snap->mv[e].pos[i] = NAN;
             int ke = 0, km = 0;
             for (int e = 0; e < nev; e++)
-                if (isfinite(snap->ev[e].pos[0]) && isfinite(snap->ev[e].pos[1]) && isfinite(snap->ev[e].pos[2]))
+                if (snap->ev[e].kind <= 1 && isfinite(snap->ev[e].pos[0]) && isfinite(snap->ev[e].pos[1]) && isfinite(snap->ev[e].pos[2]))  // (neon #14 Part 1: drop kind > 1)
                     snap->ev[ke++] = snap->ev[e];
             for (int e = 0; e < nmv; e++)  // (a kill / fade never reads pos: kept, so the fx still dies)
                 if ((snap->mv[e].flags & (NMV_KILL | NMV_FADE)) ||
@@ -512,8 +548,7 @@ static inline bool net_unpack_ex(const uint8_t *in, int len, int *type, uint8_t 
         int np = p[1 + n];
         if (np > NET_HELLO_PEERS || len != NET_HDR + 2 + n + np * NET_ADDR_SIZE) return false;
         if (name) {
-            memcpy(name, p + 1, (size_t)n);
-            name[n] = 0;
+            net_name_clean(name, NET_NAME_MAX + 1, p + 1, n);  // (s292 mpsec2 L7: whole UTF-8 characters, no control bytes, as Melty's cleanName)
         }
         const uint8_t *q = p + 2 + n;
         int k = 0;
@@ -560,6 +595,8 @@ static inline bool net_unpack_ex(const uint8_t *in, int len, int *type, uint8_t 
         if (!net_loot_body_ok(p, len - NET_HDR)) return false;
     } else if (t == NET_WORLD) {  // (s290 networld) read by net_unpack_world; here the op, the counts, the pages and the exact size
         if (!net_world_body_ok(p, len - NET_HDR)) return false;
+    } else if (t == NET_STORY || t == NET_RTIME) {  // (s292 mpcore) read by net_unpack_story / net_unpack_rtime; here the op and the exact size
+        if (!net_story_body_ok(t, p, len - NET_HDR)) return false;
     } else {
         return false;
     }
@@ -798,7 +835,7 @@ typedef struct { float pos[3]; uint16_t r, h; uint8_t flags; } NetFireEnt;  // r
 
 static inline uint16_t net_fire_q(float u) { return (uint16_t)(!(u > 0) ? 0 : u >= 655.35f ? 65535 : (int)(u * 100.0f + 0.5f)); }
 static inline void net_w32f(uint8_t *p, float f) { uint32_t u; memcpy(&u, &f, 4); net_w32(p, u); }
-static inline float net_r32f(const uint8_t *p) { uint32_t u = net_r32(p); float f; memcpy(&f, &u, 4); return f; }
+static inline float net_r32f(const uint8_t *p) { uint32_t u = net_r32(p); float f; memcpy(&f, &u, 4); return fabsf(f) <= NET_F_MAX ? f : NAN; }  // (s293 mpsec5: as net_rf)
 static inline int net_pack_fire(uint8_t player, uint16_t seq, const NetFireEnt *e, int n, uint8_t *out, int cap) {
     if (!e || n < 1 || n > NET_FIRE_MAX) return -1;
     int len = NET_HDR + n * NET_FIRE_ENT;
@@ -1096,7 +1133,7 @@ static inline int net_pack_warp(uint8_t player, uint16_t seq, const NetWarpMsg *
 // sora_warp_core.h wsp_choose drops a NaN / out-of-range spot)
 static inline bool net_unpack_warp(const uint8_t *in, int len, uint8_t *player, uint16_t *seq, NetWarpMsg *m) {
     int t = 0;
-    if (!in || !m || in[3] != NET_WARP || !net_unpack_ex(in, len, &t, player, seq, NULL, NULL, NULL, NULL)) return false;
+    if (!in || !m || len < NET_WARP_HEAD || in[3] != NET_WARP || !net_unpack_ex(in, len, &t, player, seq, NULL, NULL, NULL, NULL)) return false;  // (s292 mpsec: the length before in[3])
     const uint8_t *p = in + NET_HDR;
     memset(m, 0, sizeof *m);
     m->op = p[0], m->target = p[1], m->nonce = net_r32(p + 2);
@@ -1761,7 +1798,12 @@ enum { NORF_REST = 1, NORF_HELD = 2 };
 enum { NORH_PART = 0x0c, NORH_HORSE = 0, NORH_SADDLE = 4, NORH_REINS = 8 };  // (kind 3: flags & NORH_PART)
 enum { NOE_BREAK = 1, NOE_TOLD = 2 };
 #define NET_OBJS_AS 28  // (kinds 2 / 3: the AS name's bytes, its NUL included: 27 letters at most)
-typedef struct { uint8_t kind, flags; uint32_t h; float m[12]; uint32_t extra; char as[NET_OBJS_AS]; uint8_t coat; } NetObjRec;  // (as: kinds 2, 3; coat: kind 3, s291)
+// (s292 mane) kind 3, the horse, when its AS name has 23 letters at most (every AS a horse plays in slot 0: 19 at most, the 1.9.0
+//   romfs' 54 horse AS names): as[24] = its mane (sora_net_objs_core.h nh_mane_byte: 1 + its index in NH_MANES, 0 = not known /
+//   none), as[25] = its Foot_Visibility frame + 1, as[26] = its Horseshoe frame + 1 (0 = not known). Bytes after the name's NUL:
+//   an older build writes 0 there and reads up to the NUL only (net_unpack_objs below): no NET_VERSION change.
+#define NET_HORSE_X 24  // (s292 mane: the first of the three bytes; a name longer than NET_HORSE_X - 1 letters carries none)
+typedef struct { uint8_t kind, flags; uint32_t h; float m[12]; uint32_t extra; char as[NET_OBJS_AS]; uint8_t coat, mane, foot, shoe; } NetObjRec;  // (as: kinds 2, 3; coat: kind 3, s291; mane / foot / shoe: kind 3, s292)
 typedef struct { uint8_t op, kind; uint32_t h; float pos[3]; int8_t dir[2]; } NetObjEv;
 
 // (s289 objs parts 3-4) a row-major 3x4 matrix's rotation <-> a unit quaternion x y z w (w >= 0); the rows are BotW's
@@ -1803,6 +1845,8 @@ static inline int net_pack_objs(uint8_t player, uint16_t seq, const NetObjRec *r
             memset(q + 30, 0, NET_OBJS_AS);
             for (int j = 0; j < NET_OBJS_AS - 1 && r[i].as[j]; j++) q[30 + j] = (uint8_t)r[i].as[j];
             if (r[i].kind == NOR_HORSE) q[30 + NET_OBJS_AS - 1] = r[i].coat;  // (s291 horsefix: 0 = as before)
+            if (r[i].kind == NOR_HORSE && !q[30 + NET_HORSE_X - 1])  // (s292 mane: the name ends before byte 23; all 0 = as before)
+                q[30 + NET_HORSE_X] = r[i].mane, q[30 + NET_HORSE_X + 1] = r[i].foot, q[30 + NET_HORSE_X + 2] = r[i].shoe;
             continue;
         }
         for (int j = 0; j < 12; j++) net_w32f(q + 6 + 4 * j, r[i].m[j]);
@@ -1869,11 +1913,15 @@ static inline bool net_unpack_objs(const uint8_t *in, int len, uint8_t *player, 
             for (int j = 0; j < NET_OBJS_AS - 1; j++) {
                 uint8_t c = q[30 + j];
                 if (!c) break;
-                if (c < 0x20 || c > 0x7e) name_ok = false;
+                // (s292 mpsec: AS names are [A-Za-z0-9_-]: no path / format / space characters. s292 mpsec2 L6, measured: all 6211
+                // AS names of the 2241 baslists in the 1.9.0 romfs (ASDefine Name + Filename, sb/s292/mpsec2/l6) pass)
+                if (!net_area_chars((const char *)&c, 1)) name_ok = false;
                 o->as[j] = (char)c;
             }
             if (!name_ok) memset(o->as, 0, sizeof o->as);
             if (o->kind == NOR_HORSE) o->coat = q[30 + NET_OBJS_AS - 1];  // (s291 horsefix: the coat byte, 0 from an older build)
+            if (o->kind == NOR_HORSE && !q[30 + NET_HORSE_X - 1])  // (s292 mane: 0 from an older build; range-checked by their user, sora_net_objs_core.h)
+                o->mane = q[30 + NET_HORSE_X], o->foot = q[30 + NET_HORSE_X + 1], o->shoe = q[30 + NET_HORSE_X + 2];
         } else ok = false;
         if (ok) k++;
     }
@@ -1902,4 +1950,100 @@ static inline bool net_unpack_objev(const uint8_t *in, int len, uint8_t *player,
     for (int j = 0; j < 3; j++) e->pos[j] = net_r32f(p + 6 + 4 * j), ok = ok && isfinite(e->pos[j]) && fabsf(e->pos[j]) < 1e6f;
     e->dir[0] = (int8_t)p[18], e->dir[1] = (int8_t)p[19];
     return ok;
+}
+
+// ---- (s292 mpcore) NET_STORY + NET_RTIME: the UDP room's story and room time (sora_net_udp.h; UDP rooms only) ----
+// The same story Melty's room keeps (sora_melty_story_*: keys -> small values, the leader's whole copy to a joiner), carried
+// as reliable packets between the copies (sora_net_rel.h). hdr (player, seq = this kind's own counter) + op:
+//   NST_SET    u8 klen (1..NET_STORY_KEY_MAX, chars 0x21..0x7e), key, u16 vlen (0..NET_STORY_VAL_MAX), value
+//   NST_CLEAR  u8 plen (1..NET_STORY_KEY_MAX), prefix   (every key that starts with it goes)
+//   NST_BEGIN  u16 count (the leader's whole copy follows: count SETs, then END)
+//   NST_END    u16 count
+//   NST_MEMBER u16 0 (the sender is IN the room: it founded it or has a leader's whole copy; only members can lead)
+// NET_RTIME (NOT reliable: a late answer is no use) = the room time (the leader's clock) for the clock's "now":
+//   NRT_ASK    u8 target player, f64 t0 (the asker's ms)               -> 17 B
+//   NRT_ANS    u8 target player, f64 t0 (echoed), f64 the leader's room ms -> 25 B
+//   NRT_ASK_SYNC  = NRT_ASK + "your story has not reached me" (the leader sends its whole copy again)  -> 17 B
+#define NET_STORY_KEY_MAX 63
+#define NET_STORY_VAL_MAX 512
+enum { NST_SET = 1, NST_CLEAR = 2, NST_BEGIN = 3, NST_END = 4, NST_MEMBER = 5 };
+enum { NRT_ASK = 1, NRT_ANS = 2, NRT_ASK_SYNC = 3 };
+#define NET_RTIME_ASK_LEN (NET_HDR + 10)
+#define NET_RTIME_ANS_LEN (NET_HDR + 18)
+static inline bool net_story_key_ok(const uint8_t *k, int n) {
+    if (n < 1 || n > NET_STORY_KEY_MAX) return false;
+    for (int i = 0; i < n; i++) if (k[i] < 0x21 || k[i] > 0x7e) return false;
+    return true;
+}
+static inline bool net_story_body_ok(int t, const uint8_t *p, int n) {
+    if (n < 1) return false;
+    if (t == NET_RTIME) return ((p[0] == NRT_ASK || p[0] == NRT_ASK_SYNC) && n == NET_RTIME_ASK_LEN - NET_HDR) || (p[0] == NRT_ANS && n == NET_RTIME_ANS_LEN - NET_HDR);
+    if (t != NET_STORY) return false;
+    switch (p[0]) {
+    case NST_SET: {
+        if (n < 2 || n < 2 + p[1] + 2 || !net_story_key_ok(p + 2, p[1])) return false;  // (s292 review L4: the length before the key read)
+        int vl = net_r16(p + 2 + p[1]);
+        return vl <= NET_STORY_VAL_MAX && n == 2 + p[1] + 2 + vl;
+    }
+    case NST_CLEAR: return n >= 2 && n == 2 + p[1] && net_story_key_ok(p + 2, p[1]);
+    case NST_BEGIN: case NST_END: case NST_MEMBER: return n == 3;
+    default: return false;
+    }
+}
+typedef struct { uint8_t op; char key[NET_STORY_KEY_MAX + 1]; uint16_t vlen, count; uint8_t v[NET_STORY_VAL_MAX]; } NetStoryMsg;
+static inline int net_pack_story(uint8_t player, uint16_t seq, const NetStoryMsg *m, uint8_t *out, int cap) {
+    if (!m || !out) return -1;
+    int kl = 0, n;
+    while (kl <= NET_STORY_KEY_MAX && m->key[kl]) kl++;
+    if (m->op == NST_SET) {
+        if (!net_story_key_ok((const uint8_t *)m->key, kl) || m->vlen > NET_STORY_VAL_MAX) return -1;
+        n = NET_HDR + 2 + kl + 2 + m->vlen;
+    } else if (m->op == NST_CLEAR) {
+        if (!net_story_key_ok((const uint8_t *)m->key, kl)) return -1;
+        n = NET_HDR + 2 + kl;
+    } else if (m->op == NST_BEGIN || m->op == NST_END || m->op == NST_MEMBER) n = NET_HDR + 3;
+    else return -1;
+    if (cap < n) return -1;
+    net_hdr(out, NET_STORY, player, seq);
+    uint8_t *p = out + NET_HDR;
+    p[0] = m->op;
+    if (m->op == NST_SET || m->op == NST_CLEAR) {
+        p[1] = (uint8_t)kl, memcpy(p + 2, m->key, (size_t)kl);
+        if (m->op == NST_SET) net_w16(p + 2 + kl, m->vlen), memcpy(p + 4 + kl, m->v, m->vlen);
+    } else net_w16(p + 1, m->count);
+    return n;
+}
+static inline bool net_unpack_story(const uint8_t *in, int len, uint8_t *player, uint16_t *seq, NetStoryMsg *m) {
+    int t = 0;
+    if (!in || !m || len < NET_HDR || in[3] != NET_STORY || !net_unpack_ex(in, len, &t, player, seq, NULL, NULL, NULL, NULL)) return false;
+    const uint8_t *p = in + NET_HDR;
+    memset(m, 0, sizeof *m);
+    m->op = p[0];
+    if (m->op == NST_SET || m->op == NST_CLEAR) {
+        memcpy(m->key, p + 2, p[1]), m->key[p[1]] = 0;
+        if (m->op == NST_SET) m->vlen = net_r16(p + 2 + p[1]), memcpy(m->v, p + 4 + p[1], m->vlen);
+    } else m->count = net_r16(p + 1);
+    return true;
+}
+static inline void net_w64d(uint8_t *p, double d) { uint64_t u; memcpy(&u, &d, 8); net_w32(p, (uint32_t)u), net_w32(p + 4, (uint32_t)(u >> 32)); }
+// (s293 mpsec5 F5) a room / clock time in ms: |t| < 1e13 (317 years of ms; doubles hold integers exactly to 9e15, so sums /
+// differences of two stay exact to the ms and finite). Our times are GetTickCount64 ms or the room's ms run on from it
+#define NRT_T_MAX 1e13
+static inline double net_r64d(const uint8_t *p) { uint64_t u = net_r32(p) | (uint64_t)net_r32(p + 4) << 32; double d; memcpy(&d, &u, 8); return d; }
+static inline int net_pack_rtime(uint8_t player, uint16_t seq, int op, uint8_t target, double t0, double room, uint8_t *out, int cap) {
+    int n = op == NRT_ASK || op == NRT_ASK_SYNC ? NET_RTIME_ASK_LEN : op == NRT_ANS ? NET_RTIME_ANS_LEN : -1;
+    if (n < 0 || !out || cap < n) return -1;
+    net_hdr(out, NET_RTIME, player, seq);
+    out[NET_HDR] = (uint8_t)op, out[NET_HDR + 1] = target;
+    net_w64d(out + NET_HDR + 2, t0);
+    if (op == NRT_ANS) net_w64d(out + NET_HDR + 10, room);
+    return n;
+}
+// -> false = not a good NET_RTIME (also a non-finite time)
+static inline bool net_unpack_rtime(const uint8_t *in, int len, uint8_t *player, int *op, uint8_t *target, double *t0, double *room) {
+    int t = 0;
+    if (!in || len < NET_HDR || in[3] != NET_RTIME || !net_unpack_ex(in, len, &t, player, NULL, NULL, NULL, NULL, NULL)) return false;
+    *op = in[NET_HDR], *target = in[NET_HDR + 1], *t0 = net_r64d(in + NET_HDR + 2);
+    *room = *op == NRT_ANS ? net_r64d(in + NET_HDR + 10) : 0;
+    return fabs(*t0) < NRT_T_MAX && fabs(*room) < NRT_T_MAX;  // (s293 mpsec5 F5: also false for NaN / Inf)
 }

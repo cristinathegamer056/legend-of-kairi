@@ -23,8 +23,8 @@
 #define LH_SLOW_MS 15000         // a request still loading after this: said once
 #define LH_FRAME_MS 3000         // a command that never met a game-thread frame in this long: refused
 
-typedef enum { LH_NONE, LH_SPAWN, LH_HERE, LH_NEAR, LH_OFF, LH_STAM, LH_DIAG, LH_BAD } LhCmd;
-static const char *const LH_CMD_TXT[] = {"none", "spawn", "here", "near", "off", "stam", "diag", "bad"};
+typedef enum { LH_NONE, LH_SPAWN, LH_HERE, LH_NEAR, LH_OFF, LH_STAM, LH_DIAG, LH_RIDE, LH_BAD } LhCmd;
+static const char *const LH_CMD_TXT[] = {"none", "spawn", "here", "near", "off", "stam", "diag", "ride", "bad"};
 
 // a horse nethorse counts (nh_horse: GameRomHorse* without Saddle / Reins, GameROMMotorcycle), plain letters only
 static inline bool lh_name_ok(const char *n) {
@@ -49,6 +49,7 @@ static inline LhCmd lh_parse(const char *ln, char name[LH_NAME_MAX], float *arg)
     if (!strcmp(w, "here")) return n == 1 ? LH_HERE : LH_BAD;
     if (!strcmp(w, "off")) return n == 1 ? LH_OFF : LH_BAD;
     if (!strcmp(w, "diag")) return n == 1 ? LH_DIAG : LH_BAD;
+    if (!strcmp(w, "ride")) return n == 1 ? LH_RIDE : LH_BAD;  // (s309 mount)
     if (!strcmp(w, "near")) {
         if (n == 1) return *arg = LH_NEAR_M, LH_NEAR;
         float m = strtof(x, &end);
@@ -99,4 +100,77 @@ static inline LhWait lh_wait(int unit_state, uint64_t waited_ms, bool said_slow)
     if (unit_state == 2) return LHW_TAKE;
     if (unit_state == 3 || unit_state == 5) return LHW_FAILED;
     return waited_ms >= LH_SLOW_MS && !said_slow ? LHW_SLOW : LHW_WAIT;
+}
+
+// ---- (s309 mount) `labhorse ride`: the scripted mount, LAB-ONLY. Why: s309 R4's `input 0:X:12` did not mount on either copy
+// (pc: the X became the no-wall pick-up try, but no ride; copy2: the X became a "Duel" ask toward pc 5.9 m away, so no horse
+// was within duelhorse's 5 m by then = the made wild horse had walked off). The same X DID mount in s291d / s291e / s292a /
+// s292h (all: the X's pick-up try = BotW's A with Link's pad open). So `ride` does that same A without the pad's X: each try
+// puts the horse at Link's side again (it wanders), waits for it to land, opens Link's pad (the pick-up try's window: Sora's
+// drive off) and holds BotW's A; up to LH_RIDE_TRIES tries until the riding bit shows. Steps are counted in presented frames.
+#define LH_RIDE_TRIES 4          // tries before it gives up
+#define LH_RIDE_SETTLE 20        // presents from a put to the A (the warped horse lands; GUESS: s291e m2/m3 pressed ~40 after a `here`)
+#define LH_RIDE_A_AT 2           // A starts this many presents after the pad opens (BotW first sees a frame without A = a fresh press)
+#define LH_RIDE_A_LEN 10         // presents of A (the s291-s292 mounts: X held 12 = about 10 presents of A with the pad open)
+#define LH_RIDE_WATCH 60         // presents from the pad's opening for the riding bit, else the next try (the pick-up window is 30)
+#define LH_RIDE_IDLE_MAX 300     // presents to wait for Sora standing idle on the ground before a try (else: refused)
+#define LH_RIDE_MAX 1200         // presents for the whole ride command (20 s at 60), whatever happens
+#define LH_RIDE_REPUT_M 2.5f     // a later try puts the horse again only when it is farther than this (the first try always does)
+
+typedef enum { LR_OFF, LR_START, LR_SETTLE, LR_WATCH } LrPhase;
+typedef enum { LRA_NONE, LRA_PUT, LRA_OPEN, LRA_RODE, LRA_NO_HORSE, LRA_NOT_IDLE, LRA_GAVE_UP } LrAct;
+typedef struct {
+    LrPhase ph;
+    int tries;
+    uint64_t t, begin;            // (presents: this phase's start, the command's start)
+    uint64_t a_from, a_until;     // BotW's A is held in [a_from, a_until) (presents; 0 0 = none)
+} LhRide;
+
+static inline void lh_ride_begin(LhRide *r, uint64_t present) {
+    memset(r, 0, sizeof *r);
+    r->ph = LR_START, r->t = r->begin = present;
+}
+static inline void lh_ride_stop(LhRide *r) { r->ph = LR_OFF, r->a_from = r->a_until = 0; }
+// one world frame. riding = Link's riding bit; idle = Sora stands idle on the ground, no climb / pick-up window open, not paused;
+// horse_d = our horse's distance from Link (< 0 = no horse). -> what the glue does now (LRA_OPEN: open the pad, A per lh_ride_a)
+static inline LrAct lh_ride_step(LhRide *r, uint64_t present, bool riding, bool idle, float horse_d) {
+    if (r->ph == LR_OFF) return LRA_NONE;
+    if (riding) return lh_ride_stop(r), LRA_RODE;
+    if (!(horse_d >= 0)) return lh_ride_stop(r), LRA_NO_HORSE;
+    if (present - r->begin >= LH_RIDE_MAX) return lh_ride_stop(r), LRA_GAVE_UP;
+    switch (r->ph) {
+    case LR_START:
+        if (!idle) {
+            if (present - r->t >= LH_RIDE_IDLE_MAX) return lh_ride_stop(r), LRA_NOT_IDLE;
+            return LRA_NONE;
+        }
+        r->ph = LR_SETTLE, r->t = present;
+        return r->tries == 0 || horse_d > LH_RIDE_REPUT_M ? LRA_PUT : LRA_NONE;
+    case LR_SETTLE:
+        if (present - r->t < LH_RIDE_SETTLE) return LRA_NONE;
+        if (!idle) { r->ph = LR_START, r->t = present; return LRA_NONE; }  // (busy again: wait for idle, then put again if it walked)
+        r->ph = LR_WATCH, r->t = present, r->tries++;
+        r->a_from = present + LH_RIDE_A_AT, r->a_until = r->a_from + LH_RIDE_A_LEN;
+        return LRA_OPEN;
+    case LR_WATCH:
+        if (present - r->t < LH_RIDE_WATCH) return LRA_NONE;
+        r->a_from = r->a_until = 0;
+        if (r->tries >= LH_RIDE_TRIES) return lh_ride_stop(r), LRA_GAVE_UP;
+        r->ph = LR_START, r->t = present;
+        return LRA_NONE;
+    default: return LRA_NONE;
+    }
+}
+// BotW's A this present? (any thread: the pad tap reads it)
+static inline bool lh_ride_a(const LhRide *r, uint64_t present) { return r->ph == LR_WATCH && present >= r->a_from && present < r->a_until; }
+// (s310 nits 4, review310 NIT 4) an unfocused copy: BotW's A by the exe's injection (input_inject_buttons: a new call replaces the
+// old, counted from the next poll), a short slice per world frame instead of the whole LH_RIDE_A_LEN at once. lh_ride_tick runs on
+// a world frame only (never paused), so a menu that opens stops the A within LH_INJ_SLICE presents (was up to LH_RIDE_A_LEN).
+// GUESS: a world frame at least every LH_INJ_SLICE presents (else the A has a gap = a second press; the focused pad tap has none).
+// -> presents of A to inject this world frame (0 = none): the window's rest, at most LH_INJ_SLICE
+#define LH_INJ_SLICE 3
+static inline int lh_inj_slice(const LhRide *r, uint64_t present) {
+    if (!lh_ride_a(r, present)) return 0;
+    uint64_t left = r->a_until - present;
+    return left < LH_INJ_SLICE ? (int)left : LH_INJ_SLICE;
 }

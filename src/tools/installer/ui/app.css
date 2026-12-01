@@ -131,6 +131,7 @@ h1 { margin: 0 0 6px; font-weight: 600; font-size: 28px; color: var(--gold); let
 .btn:focus-visible { outline: 2px solid var(--gold); }
 .btn.warn { border-color: rgba(255, 138, 122, 0.45); }
 .btn[hidden] { display: none; }
+#b-fsave:disabled { opacity: .45; cursor: default; }   /* (s292 review L1) the Invite friends box did not load */
 .log { margin: 12px 0 0; padding: 8px 10px; height: 170px; overflow: auto; background: rgba(0, 0, 0, 0.35);
        border-radius: 6px; font: 12px/1.35 Consolas, monospace; color: #b9c6e6; white-space: pre-wrap; user-select: text; }
 .log[hidden] { display: none; }
@@ -327,3 +328,48 @@ html.calm .panel > .sheen { display: none; }
   #s-setup > .cols { min-height: 0; flex: 1 1 auto; overflow-y: auto; margin-left: -20px; padding-left: 20px;
     scrollbar-width: thin; scrollbar-color: rgba(110, 150, 230, .45) transparent; }
 }
+
+/* ================================================================== (s292) Invite friends: the friends' addresses + the room key */
+body.intro .rows > :nth-child(9) { --i: 10; } body.intro .rows > :nth-child(10) { --i: 11; } body.intro .rows > :nth-child(11) { --i: 12; }
+#s-friends .lead b { color: var(--gold); font-weight: 600; }
+.fr { display: flex; gap: 22px; min-height: 0; flex: 0 1 auto; overflow-y: auto; }
+.fcol { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
+.fmine { border-left: 1px solid var(--gold-deep); padding-left: 18px; }
+.flbl { color: var(--dim); font-size: 14.5px; letter-spacing: 0.6px; text-transform: uppercase; margin: 2px 0 6px; }
+.fcol textarea, .fcol input { all: unset; box-sizing: border-box; display: block; width: 100%; padding: 8px 11px; border-radius: 6px;
+  border: 1px solid var(--line); background: rgba(5, 11, 28, 0.75); color: var(--text); font: 500 17px/1.35 "Fira Sans", "Segoe UI", sans-serif;
+  user-select: text; cursor: text; white-space: pre; overflow: auto; }
+.fcol textarea { min-height: 84px; max-height: 120px; resize: none; }
+.fcol textarea::placeholder, .fcol input::placeholder { color: rgba(139, 156, 196, 0.6); }
+.fcol textarea:focus, .fcol input:focus { border-color: rgba(244, 197, 78, 0.75); background: rgba(8, 18, 44, 0.9); }
+/* (s305 uicheck) items never shrink: a tall box scrolls in .fr instead of squashing Copy invite to 16 px */
+.fcol > * { flex-shrink: 0; }
+/* (s305) the key gets its own full-width line, the two buttons go under it (was 58 px wide next to them) */
+.fkey { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.fkey input { flex: 1 1 100%; }
+.fkey .btn { flex: 0 0 auto; }
+.fhint { color: var(--dim); font-size: 13.5px; margin: 6px 0 12px; }
+.fhint b { color: var(--text); font-weight: 600; }
+.ferr { margin: 0 0 6px; padding: 8px 10px; border-radius: 6px; border: 1px solid rgba(255, 138, 122, 0.5); background: rgba(80, 20, 20, 0.35);
+  color: var(--bad); font-size: 14px; white-space: pre-line; user-select: text; }
+.fwarn { margin: 0 0 6px; padding: 8px 10px; border-radius: 6px; border: 1px solid rgba(255, 200, 100, 0.5); background: rgba(80, 60, 10, 0.3); font-size: 14px; }
+.fwarn[hidden] { display: none; }
+.ferr[hidden] { display: none; }
+/* (s305) a long Save / Copy message wraps in place instead of pushing Back to a 2nd line */
+#s-friends .fok { flex: 1 1 0; min-width: 0; }
+.fok { color: var(--ok); font-size: 14px; margin-left: 4px; user-select: text; overflow-wrap: anywhere; }
+.mine { display: grid; gap: 7px; margin-bottom: 12px; }
+.mrow { display: flex; flex-direction: column; }
+.mrow .mk { color: var(--dim); font-size: 13px; }
+.mrow .mv { color: var(--text); font-size: 18px; font-weight: 600; user-select: text; overflow-wrap: anywhere; }
+.mrow.ts .mv, .mrow.key .mv { color: var(--gold); }
+.mrow.none .mv { color: var(--bad); font-size: 14.5px; font-weight: 500; }
+.fmine .btn { align-self: flex-start; }
+.fopt { text-transform: none; letter-spacing: 0; font-size: 13px; opacity: .8; }
+.fadv { margin-top: 6px; border-top: 1px solid rgba(244, 197, 78, 0.25); padding-top: 8px; }
+.fadv summary { cursor: pointer; color: var(--dim); font-size: 13.5px; user-select: none; list-style-position: inside; }
+.fadv summary:hover { color: var(--gold); }
+.fadv-body { margin-top: 8px; }
+.fadv-body input { max-width: 120px; }
+@media (max-width: 960px) { .fr { flex-direction: column; gap: 10px; } .fmine { border-left: 0; padding-left: 0; border-top: 1px solid var(--gold-deep); padding-top: 10px; } }
+@media (max-height: 700px) { .fcol textarea { min-height: 64px; } .fhint { margin-bottom: 8px; } .mrow .mv { font-size: 16px; } }

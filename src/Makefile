@@ -55,7 +55,7 @@ RT_SRC   := $(filter-out runtime/control.c runtime/control_game.c,$(wildcard run
             $(wildcard runtime/nvn/*.c) $(wildcard runtime/nvn/maxwell/*.c) runtime/platform/$(PLATFORM).c
 RT_HDRS  := $(wildcard runtime/*.h) $(wildcard runtime/platform/*.h) $(wildcard runtime/nvn/*.h) \
             $(wildcard runtime/nvn/maxwell/*.h) $(wildcard runtime/nvn/vulkan/*.h) $(wildcard runtime/ui/*.h) \
-            $(wildcard runtime/services/*.h)
+            $(wildcard runtime/services/*.h) $(wildcard runtime/third_party/monocypher/*.[ch])  # (s292 crypt: sora_noise.h includes it)
 UI_SRC   := $(wildcard runtime/ui/*.mm)
 UI_OBJ   := $(patsubst runtime/%.mm,$(B)/rt/%.o,$(UI_SRC))
 IMGUI_OBJ := $(B)/imgui/imgui.o $(B)/imgui/imgui_draw.o $(B)/imgui/imgui_tables.o $(B)/imgui/imgui_widgets.o \
@@ -294,6 +294,13 @@ endif
 $(shell [ "$$(cat $(B)/sora_melty_id 2>/dev/null)" = '$(if $(SORA_MELTY_SRC),melty,none)' ] || echo '$(if $(SORA_MELTY_SRC),melty,none)' > $(B)/sora_melty_id)
 SORA_DEPS   += $(B)/sora_melty_id
 endif
+# (s292 crypt) NO_UDPNET=1: a sora_mod.dll without the mod's own UDP multiplayer (no room key, no Noise / ChaCha20-Poly1305,
+# no Monocypher: runtime/sora_net_udp_off.h in place of sora_net_udp.h), for a single-player package; Melty rooms as before
+ifneq ($(NO_UDPNET),)
+SORA_CFLAGS += -DSORA_NO_UDPNET
+endif
+$(shell mkdir -p $(B); [ "$$(cat $(B)/sora_udpnet_id 2>/dev/null)" = '$(if $(NO_UDPNET),off,on)' ] || echo '$(if $(NO_UDPNET),off,on)' > $(B)/sora_udpnet_id)
+SORA_DEPS   += $(B)/sora_udpnet_id
 
 # linked to a temp name, then renamed over (the game runs a copy of it: sora_mod_live<n>.dll)
 $(B)/sora_mod.dll: runtime/sora.c runtime/sora_params.h $(RT_HDRS) $(SORA_DEPS) | $(EXE)
@@ -302,9 +309,10 @@ $(B)/sora_mod.dll: runtime/sora.c runtime/sora_params.h $(RT_HDRS) $(SORA_DEPS) 
 	$(SORA_LD) -shared -fuse-ld=lld -o $@.tmp.dll $(SORA_OBJ) $(B)/savagewind.dll.a $(SORA_LDLIBS)
 	mv -f $@.tmp.dll $@
 
-$(B)/sora_mod.so: runtime/sora.c runtime/sora_params.h $(RT_HDRS) | $(EXE)
+# (s293 twopkg) NO_UDPNET=1 here too (the Deck's single-player package): SORA_CFLAGS is the DLL's, so the flag is named again
+$(B)/sora_mod.so: runtime/sora.c runtime/sora_params.h $(RT_HDRS) $(B)/sora_udpnet_id | $(EXE)
 	@mkdir -p $(B)/rt
-	$(CC) $(RTFLAGS) -fPIC -c runtime/sora.c -o $(B)/rt/sora_mod.o
+	$(CC) $(RTFLAGS) $(if $(NO_UDPNET),-DSORA_NO_UDPNET) -fPIC -c runtime/sora.c -o $(B)/rt/sora_mod.o
 	$(CC) -shared -fuse-ld=lld -o $@.tmp.so $(B)/rt/sora_mod.o
 	mv -f $@.tmp.so $@
 

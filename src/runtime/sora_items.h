@@ -76,7 +76,7 @@ static int ki_apply(int id, int q_own) {
     if (g_kh2item_hp && KI[id].hp_pct > 0) q = (mx * KI[id].hp_pct + 99) / 100;
     if (KI[id].mp_pct > 0) {
         int d = (int)(MP.mp_max * (float)KI[id].mp_pct / 100.0f + 0.5f);
-        mp_change(d);
+        mp_change(pab_item(d, "MP"));  // (s293 abil2 Item Boost: itemboost 0 = d)
     }
     if (KI[id].drive != 0) dg_add(KI[id].drive < 0 ? dg_max() * 100 : KI[id].drive, "KH2 item");
     LOG("[kh2item] %s: HP %d qh, MP +%d%%, Drive %s\n", KI[id].name, q, KI[id].mp_pct, KI[id].drive < 0 ? "full" : KI[id].drive ? "+1 bar" : "-");

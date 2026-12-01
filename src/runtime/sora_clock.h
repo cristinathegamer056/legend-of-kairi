@@ -28,6 +28,15 @@
 //   change owes ONE Blood Moon, tried every 5 s until the game takes it (shrines / Divine Beasts / events say no).
 //   A held guest never gets its own midnight (speed 0; a 23.99 -> 0.01 step skips the game's new day: S191_WORLD.md), so its
 //   own Blood Moon / day count never runs: nothing to block, the room's count is the only one it plays.
+//   (s292: NOT so. Room s292b, copy2 a held guest: "[world] Blood Moon played (midnight: new day with the timer reset)" at
+//   clock 23.98Gh, its WM_BloodyMoonTimer 576 -> 717 meanwhile: its game's clock DID run under the hold (test_warp.c hold_time
+//   puts the speed to 0 once per TimeMgr; GUESS: the game sets it again after a menu / cutscene), crossed 24:00 by itself and
+//   played its own Blood Moon while the leader's game did not.)
+// MIDNIGHT (s292, live "set mclockmid 0|1", default 1 since the s292d lab; 0 = as above): a guest's hold stops at 24 - CLOCK_MID_H while the room's
+//   hour is in [24 - CLOCK_MID_H, 24) and goes straight to the room's 0:0x after it (a step: the game's new-day function
+//   never runs here; S191_WORLD.md: only TimeMgr::calc's own pass over 360 calls it). Its game can run under the hold for at
+//   most one game minute (one real second) before the next hold, so it never reaches 24:00 from there. Nothing while our
+//   Blood Moon plays (no holds then anyway). The room's count (the leader's game) is then the only Blood Moon it plays.
 // NEW LEADER (s198, "set mclocktake 1" default; 0 = the s191 behaviour): Melty hands the lead to the room host's game the
 //   moment it is back (kit story.ts chooseLeader, why BACK), and a joiner gets the room's whole story WITH who leads in one
 //   snapshot (melty_net.h STORY_S_SNAPSHOT fills storyGet's map, sets the leader, then onStorySnapshot = story_ready), so
@@ -80,6 +89,7 @@
 #define CLOCK_OWED_MS 5000.0               // an owed Blood Moon is tried again this often
 #define CLOCK_TAKE_MAX 3                   // (s198) a new leader sets the room's hour again if its game moved it before the first write
 #define CLOCK_RELOAD_MS 30000.0            // (s198 b) a save read with no trip out of the world in this long: nothing to take
+#define CLOCK_MID_H 0.1                    // (s292 mclockmid) a guest's hold stops this far before 24:00 (6 game minutes = 6 real s)
 
 enum { CLOCK_OFF, CLOCK_GUEST, CLOCK_LEADER };
 
@@ -121,6 +131,7 @@ typedef struct {
     float last_h;                    // the hour last read (-1: none)
     // guest
     bool applied_any, ours, moons_known, busy_was, owed, owed_logged;
+    bool midskip, mid_in;            // (s292) set mclockmid; the hold stops before 24:00 right now
     double applied, drift_at, wx_at, owed_at;
     int forced, moons, wx_failed, gate_old;  // forced = the weather we forced (-1 none); gate_old -1 = not read
     // leader
@@ -133,8 +144,12 @@ typedef struct {
     ClockVal w;                      // the last write
     double w_try, w_log, m_t0, m_h0;
     int rate_cls, game_moons, room_moons;  // rate_cls -1 not measured yet, 0 stopped, 1 running
-    struct { unsigned writes, holds, plays, forces, bad, releases, takes, reloads; } st;
+    struct { unsigned writes, holds, plays, forces, bad, releases, takes, reloads, midnights; } st;
 } Clock;
+
+// (s292 killsroommoon, sora_net_kills.h) the room's Blood Moon count as a GUEST follows it (u8, wraps); -1 = not a guest / not
+// known yet. A leader's (and a game outside a room's) count is its own game's.
+static int clock_room_moons(const Clock *c) { return c->role == CLOCK_GUEST && c->moons_known ? c->moons & 0xff : -1; }
 
 // ---- the wire ----
 static int clock_encode(const ClockVal *v, uint8_t out[CLOCK_WIRE_LEN]) {
@@ -150,6 +165,7 @@ static bool clock_decode(const void *b, int len, ClockVal *v) {
     double at, hour, rate;
     memcpy(&at, p, 8), memcpy(&hour, p + 8, 8), memcpy(&rate, p + 16, 8);
     if (!isfinite(at) || !isfinite(hour) || !isfinite(rate) || hour < 0 || hour > 24 || fabs(rate) > CLOCK_RATE_MAX) return false;
+    if (!(fabs(at) < 1e13)) return false;  // (s293 mpsec5 F5: a room ms (net_unpack_rtime's bound): clock_at's (now - at) * rate stays finite)
     v->at = at, v->hour = hour >= 24 ? 0 : hour, v->rate = rate;
     v->weather = len >= 25 && p[24] != 0xff ? p[24] : -1;
     v->moons = len >= 26 ? p[25] : -1;
@@ -183,7 +199,7 @@ static const char *clock_role_name(int r) { return r == CLOCK_LEADER ? "leader" 
 
 // ---- the core ----
 static void clock_guest_reset(Clock *c) {
-    c->ours = c->applied_any = c->busy_was = c->owed = c->owed_logged = false;
+    c->ours = c->applied_any = c->busy_was = c->owed = c->owed_logged = c->mid_in = false;
     c->forced = c->wx_failed = c->gate_old = -1, c->drift_at = 0, c->wx_at = c->owed_at = -1e300;
 }
 // Our hold / weather force go (only ours), the paraglider gate back to 0 if it was 0. The guest state starts over.
@@ -277,6 +293,14 @@ static void clock_guest(Clock *c) {
     bool busy = c->io.bloodmoon_busy && c->io.bloodmoon_busy(c->io.ctx);
     if (busy) c->busy_was = true;  // (our Blood Moon is on its way: a hold now would undo its 24:00 push)
     else {
+        bool mid = c->midskip && t >= 24.0 - CLOCK_MID_H;  // (s292 mclockmid: no midnight of this game's own)
+        if (mid) {
+            if (!c->mid_in)
+                c->st.midnights++, clock_logf(c, "[clock] guest: midnight: our hold stops at %.2f until the room's clock is past 0:00 (mclockmid: this game runs no "
+                                                 "new day of its own; the room's Blood Moon count decides)", 24.0 - CLOCK_MID_H);
+            t = 24.0 - CLOCK_MID_H;
+        }
+        c->mid_in = mid;
         bool need = !c->applied_any || c->busy_was || clock_dist(t, c->applied) >= CLOCK_STEP_H || !held || clock_dist(h, c->applied) >= CLOCK_STEP_H;
         if (!need && c->io.hour_shown && (now - c->drift_at >= CLOCK_DRIFT_MS || now < c->drift_at)) {  // (the game's clock runs under our hold?)
             float s = c->io.hour_shown(c->io.ctx);
@@ -290,6 +314,7 @@ static void clock_guest(Clock *c) {
                 c->ours = true;
                 c->gate_old = c->io.gate_get ? c->io.gate_get(c->io.ctx) : -1;
             }
+            if (!isfinite(t)) return;  // (s293 mpsec5 F5: never a NaN hour into the game, whatever came before)
             c->io.hour_hold(c->io.ctx, (float)t);
             c->applied = t, c->applied_any = true, c->busy_was = false, c->st.holds++, c->last_h = (float)t;
         }
@@ -328,6 +353,7 @@ static void clock_take(Clock *c, float h, bool held, double now, bool reload) {
         clock_logf(c, "[clock] took the room's clock %.2f as the new leader (our game is there already; the value is %.1f s old)", t, age);
         return;
     }
+    if (!isfinite(t)) return;  // (s293 mpsec5 F5)
     int gate = !held && c->io.gate_get ? c->io.gate_get(c->io.ctx) : -1;
     c->io.hour_hold(c->io.ctx, (float)t);
     if (!held) c->io.hour_release(c->io.ctx);
@@ -481,29 +507,32 @@ static struct {
     bool (*gate_put)(int v);
     int (*inworld)(void);            // (s198) sora.c sora_clock_in_world
     int (*save_ev)(uint64_t *seq, int *slot, int *kind, char *dir, int n);  // (s198 b) exe fs_save_event (services/fs.c)
+    int mid;                         // (s292) live "set mclockmid 0|1" (default 1 since the s292d lab; 0 = as before)
     uint64_t sev_seq;                // its last event seen by us
     bool sev_live;                   // false: the events so far are old (first look, or after a time outside a room)
     uint64_t sev_pend[16];           // when a slot's write began (kind 1; 0 = written out (2)): a read within 10 s is a check
-} CK = {.on = -1, .wxmode = 1, .fake = -1, .fake_wx = -1, .fake_cl = -1, .take = 1};
+} CK = {.on = -1, .wxmode = 1, .fake = -1, .fake_wx = -1, .fake_cl = -1, .take = 1, .mid = 1};
 
+// (s292 mpcore) the room through nroom_* (sora_net_udp.h): Melty's sora_melty_* in a Melty room (the same calls as before),
+// the UDP room's story / leader / time otherwise
 static bool ck_dev(void) { return CK.fake >= 0 || CK.lead; }
-static double ck_now(void *x) { (void)x; return ck_dev() ? (double)GetTickCount64() : sora_melty_now_ms(); }
-static int ck_ready(void *x) { (void)x; return CK.lead || sora_melty_story_ready(); }
-static int ck_leader(void *x) { (void)x; return CK.lead || sora_melty_story_leader(); }
+static double ck_now(void *x) { (void)x; return ck_dev() ? (double)GetTickCount64() : nroom_now_ms(); }
+static int ck_ready(void *x) { (void)x; return CK.lead || nroom_story_ready(); }
+static int ck_leader(void *x) { (void)x; return CK.lead || nroom_story_leader(); }
 static int ck_set(void *x, const char *k, const void *v, int n) {
     (void)x;
-    if (!CK.lead) return sora_melty_story_set(k, v, n);
+    if (!CK.lead) return nroom_story_set(k, v, n);
     ClockVal d;
     if (!clock_decode(v, n, &d)) LOG("[clock] would write: %s, %d bytes that do not decode\n", k, n);
     else LOG("[clock] would write: %s at %.0f hour %.3f rate %s weather %d count %d climate %d (%d bytes; set mclocklead: nothing sent)\n", k, d.at, d.hour,
              d.rate ? "normal" : "0", d.weather, d.moons, d.climate, n);
     return 1;
 }
-static int ck_get(void *x, const char *k, void *b, int cap) { (void)x; return ck_dev() ? -1 : sora_melty_story_get(k, b, cap); }
+static int ck_get(void *x, const char *k, void *b, int cap) { (void)x; return ck_dev() ? -1 : nroom_story_get(k, b, cap); }
 static int ck_clear(void *x, const char *p) {
     (void)x;
     if (CK.lead) { LOG("[clock] would clear: %s* (set mclocklead: nothing sent)\n", p); return 1; }
-    return sora_melty_story_clear(p);
+    return nroom_story_clear(p);
 }
 static float ck_hour(void *x, bool *held) { (void)x; *held = false; return CK.hour ? CK.hour(held) : -1; }
 static float ck_shown(void *x) { (void)x; float e[4]; return CK.env && CK.env(e) && e[0] >= 0 ? e[0] / 15.0f : -1; }
@@ -531,7 +560,11 @@ static void ck_io(void) {  // (every hook the core may call; the optional ones o
 }
 static bool ck_resolve(void) {
     if (CK.resolved) return CK.resolved > 0;
-#if !defined(SORA_CLOCK_NO_EXE) && defined(_WIN32)  // (host tests set the pointers themselves)
+// (s311 sync311) no `defined(_WIN32)` any more: the Deck's sora_mod.so finds the same exports through sora_win.h's
+// GetProcAddress (dlsym on the -rdynamic exe, as fs_save_event / the edmg / esync exports do). With the old guard the Deck
+// logged "this exe has no test_warp_hour ...: the room clock stays off" (RC 0.3.0 Deck log, s311) although its exe exports
+// both: a Deck guest never took the leader's hour / weather. `set mclock 0` (or SAVAGEWIND_SORA_MCLOCK=0) = off as before.
+#if !defined(SORA_CLOCK_NO_EXE)  // (host tests set the pointers themselves)
     HMODULE exe = GetModuleHandleA(NULL);
     CK.hour = (float (*)(bool *))(void *)GetProcAddress(exe, "test_warp_hour");
     CK.hold = (void (*)(float))(void *)GetProcAddress(exe, "test_warp_hold_hour");
@@ -572,18 +605,19 @@ static void ck_save_events(void) {
 }
 // Once a frame (sora_net.h net_clock_frame). in_room: a Melty room, connected. Outside a room with nothing held and no dev
 // aid it returns at once: no exe lookup, no call (UDP and solo play as before).
+static bool g_ck_udp_room;  // (s292 mpcore: sora_net.h sets it: in_room is a UDP room (room key + a friend), whose default is Melty's: on)
 static void ck_frame(bool in_room) {
     if (CK.on < 0 && in_room) {
         const char *e = getenv("SAVAGEWIND_SORA_MCLOCK");
-        CK.on = e && *e ? atoi(e) != 0 : kairi_started_by_melty(ck_getenv);
-        LOG("[clock] room clock %s (%s)\n", CK.on ? "on" : "off", e && *e ? "SAVAGEWIND_SORA_MCLOCK" : "default: on when Melty started the game");
+        CK.on = e && *e ? atoi(e) != 0 : g_ck_udp_room || kairi_started_by_melty(ck_getenv);
+        LOG("[clock] room clock %s (%s)\n", CK.on ? "on" : "off", e && *e ? "SAVAGEWIND_SORA_MCLOCK" : g_ck_udp_room ? "default: on in a UDP room" : "default: on when Melty started the game");
     }
     int dev = CK.lead ? CLOCK_LEADER : CK.fake >= 0 ? CLOCK_GUEST : CLOCK_OFF;
     bool want = dev != CLOCK_OFF || (in_room && CK.on > 0);
     if (!want && CK.c.role == CLOCK_OFF) { CK.sev_live = false; return; }
     if (want && !ck_resolve()) return;  // (no hour exports: never left OFF)
     if (!CK.io_set) ck_io();
-    CK.c.wxmode = CK.wxmode, CK.c.take_on = CK.take != 0;
+    CK.c.wxmode = CK.wxmode, CK.c.take_on = CK.take != 0, CK.c.midskip = CK.mid != 0;
     ck_save_events();
     clock_frame(&CK.c, want && dev == CLOCK_OFF, dev);
 }
@@ -650,6 +684,11 @@ static bool ck_live_set(const char *key, int v) {
         CK.take = v != 0;
         LOG("[clock] new leader: %s\n", CK.take ? "takes the room's clock first, no write off the world (default)"
                                                 : "writes its own hour at once, also from the title screen (set mclocktake 0: the s191 behaviour)");
+    } else if (!strcmp(key, "mclockmid")) {  // (s292)
+        if (CK.mid == (v != 0)) return true;
+        CK.mid = v != 0;
+        LOG("[clock] guest midnight: %s\n", CK.mid ? "our hold stops at 23:54 and steps to the room's 0:00 (no new day / Blood Moon of this game's own)"
+                                                   : "the hold follows the room's hour through 24:00 (as before)");
     } else if (!strcmp(key, "mclocklead")) {
         if (CK.lead == (v != 0)) return true;
         if (v && CK.fake >= 0) ck_fake(-1);
@@ -659,6 +698,8 @@ static bool ck_live_set(const char *key, int v) {
     } else return false;
     return true;
 }
+// (s292 killsroommoon) the room's Blood Moon count as this game (a guest) follows it; -1 = none (leader, off, not known)
+static int ck_room_moons(void) { return CK.io_set ? clock_room_moons(&CK.c) : -1; }
 static void ck_unload(void) {
     CK.fake = -1, CK.lead = false;
     if (CK.io_set && CK.c.role != CLOCK_OFF) clock_set_role(&CK.c, CLOCK_OFF, "this copy of the mod is going");

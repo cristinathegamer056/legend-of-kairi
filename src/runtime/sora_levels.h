@@ -1235,6 +1235,7 @@ static void sl_slot_tick_(bool paused) {
                 if (edmg_reset) edmg_reset(NULL);
                 else LOG("[sora] slot %d load: this exe has no linkpos_edmg_reset (old remote kills may still apply)\n", slot);
                 net_kills_on_load(slot);  // (s196 killsync, after the exe reset: our kill list goes too, then the peers are asked again)
+                net_loot_on_load();  // (neon #7: dead LTE_HERE actors -> LTE_WAIT, never false NLO_TAKE; re-arm fst==1 flags)
             }
             else if (kind == 1) sl_pend(slot, now);
             else sl_slot_done(slot, "written out (fs event)");
@@ -1668,6 +1669,8 @@ static void sl_died_tick(void) {
 static int sl_khdef = 1;
 static int shield_def_bonus(void);  // (shielddef, sora_shield.h: Link's equipped shield Guard / 10)
 static void armor_hit_log(int pct);  // (eqarmor, sora_camp.h)
+static int pab_def_bonus(void);     // (s293 abil2 Defender, sora_abil_use2.h: 0 with defender 0)
+static int pab_dmgctl_pct(int pct);  // (s293 abil2 Damage Control, sora_abil_use2.h: pct unchanged with dmgctl 0)
 static void sl_def_tick(void) {
     static void (*set)(int);
     static bool bound;
@@ -1704,13 +1707,14 @@ static void sl_def_tick(void) {
             if (lv > 99) lv = 99;
             const SlLvpm2 *e = &SL_LVPM2[lv - 1];
             int lo = e->min_str > 1 ? e->min_str : 1, hi = e->max_str > lo ? e->max_str : lo;
-            int v = e->str - (SL_LV[sl_lv() - 1].def + shield_def_bonus()), v0 = e->str;
+            int v = e->str - (SL_LV[sl_lv() - 1].def + shield_def_bonus() + pab_def_bonus()), v0 = e->str;  // (s293 abil2: + Defender)
             v = v < lo ? lo : v > hi ? hi : v, v0 = v0 < lo ? lo : v0 > hi ? hi : v0;
             pct = (100 * v + v0 - 1) / v0;
             pct = (pct * SL_DIFF_TAKEN[dif] + 99) / 100;
         }
     }
     if (!sl_khdef) pct = 100;
+    pct = pab_dmgctl_pct(pct);  // (s293 abil2 Damage Control: dmgctl 0 = unchanged)
     set(pct);
     armor_hit_log(pct);
     if (pct != said) {

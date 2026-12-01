@@ -18,21 +18,26 @@
 
 static inline const char *sora_root(void) {
     static char root[512];
-    static volatile int done;  // (racy first call is harmless: every thread computes the same string)
-    if (done) return root;
-    const char *e = getenv("SORA_ROOT");
-    if (e && *e) snprintf(root, sizeof root, "%s", e);
-    else {
+    static int done;
+    static volatile char lock;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return root;
+    while (__atomic_test_and_set(&lock, __ATOMIC_ACQUIRE)) {}
+    if (!__atomic_load_n(&done, __ATOMIC_RELAXED)) {
+        const char *e = getenv("SORA_ROOT");
+        if (e && *e) snprintf(root, sizeof root, "%s", e);
+        else {
 #ifdef _WIN32
-        snprintf(root, sizeof root, "%s", "D:/SoraBotW");
+            snprintf(root, sizeof root, "%s", "D:/SoraBotW");
 #else
-        const char *h = getenv("HOME");
-        snprintf(root, sizeof root, "%s/D/SoraBotW", h && *h ? h : "/home/deck");
+            const char *h = getenv("HOME");
+            snprintf(root, sizeof root, "%s/D/SoraBotW", h && *h ? h : "/home/deck");
 #endif
+        }
+        size_t n = strlen(root);
+        while (n > 1 && (root[n - 1] == '/' || root[n - 1] == '\\')) root[--n] = 0;
+        __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
     }
-    size_t n = strlen(root);
-    while (n > 1 && (root[n - 1] == '/' || root[n - 1] == '\\')) root[--n] = 0;
-    done = 1;
+    __atomic_clear(&lock, __ATOMIC_RELEASE);
     return root;
 }
 

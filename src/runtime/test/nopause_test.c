@@ -37,6 +37,8 @@ typedef enum { PEER_NONE, PEER_LIVE, PEER_FADING } PeerState;
 static struct { bool on, melty, dead, downed; struct { bool used; struct { PeerState st; } p; } slot[NET_MAX_PEERS]; } NET;
 static bool g_conn = true;
 static bool sora_melty_connected(void) { return g_conn; }
+static bool g_udp_room;  // (s292: a UDP room = net on + a room key + netrel 1 + udproom 1, sora_net_udp.h nudp_room)
+static bool net_room_up(void) { return NET.melty ? sora_melty_connected() : g_udp_room; }  // (= sora_net_udp.h's)
 enum { CP_CLOSED, CP_WAIT_PAUSE, CP_OPEN, CP_CLOSING, CP_PULSE, CP_HANDOVER, CP_SWITCH };  // (= sora_camp_page.h's)
 static struct { struct { int state; } page; } CAMP;
 static volatile uint64_t g_held;
@@ -565,6 +567,15 @@ static void test_glue(void) {
     g_conn = false;
     CHECK(!frame() && world_stopped());
     g_conn = true;
+    CHECK(frame() && world_runs());
+    // (s292) a UDP room counts as a room; a UDP session that is not one (no room key / netrel 0 / udproom 0) does not
+    NET.melty = false, g_udp_room = true;
+    CHECK(frame() && world_runs());
+    g_udp_room = false;
+    CHECK(!frame() && world_stopped());
+    g_udp_room = true, g_conn = false;  // (Melty's connection is never asked on UDP)
+    CHECK(frame() && world_runs());
+    NET.melty = true, g_conn = true, g_udp_room = false;
     CHECK(frame() && world_runs());
     // DOWNED (revive) / dead
     NET.downed = true;

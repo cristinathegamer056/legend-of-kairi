@@ -121,6 +121,7 @@ static bool fmw_live_key(const char *key, int v);  // (s272 4b: sora_fmwarp.h, i
 static bool du_live_key(const char *key, int v);  // (s272 duel, co-op item 6: sora_duel.h, included further down)
 static bool du_live_line(const char *ln);
 static bool lh_live_line(const char *ln);  // (s291 labhorse: sora_labhorse.h, included further down; LAB-ONLY one-shot lines)
+static uint64_t lh_pad_a(uint64_t now);    // (s309 mount: `labhorse ride`'s BotW A for pad_tap; 0 unless a ride try holds it)
 static bool du_spell(int kind, int power, const float c[3], float r, float lo, float hi);
 static void du_thunder_aim(uint64_t target, const float pos[3], const float dir[2], float at[3]);
 #include "sora_sfx.h"  // (KH2 sound effects, helper A: S35_HELPER_A_SFX.md)
@@ -144,7 +145,25 @@ static int sora_clock_in_world(void);  // (s198, defined after sora_world.h: Lin
 // (s196 killsync) the placed enemies loaded here and alive, by HashId (defined after sora_airhold.h: it reads the actor's HashId)
 #define SORA_KILLS_HOOKS 1
 static int sora_kills_loaded(uint32_t *hids, int max);
+static float g_k;  // (s292 magfx: the tentative declaration of g_k, defined below; sora_net_magfx.h scales a friend's wrist with it)
+#define NMFX_TO_U (0.01f * g_k)
 #include "sora_net.h"  // (multiplayer slice 1: UDP snapshots + events to the other player, docs/plans/2026-11-05-multiplayer-slice1.md)
+// (s292 edmgcarry, sora_net_edmg.h / sora_net_edcarry.h) every hit of ours queued for the exe from here on goes through the ledger
+// first (its map HashId: sora_net_loot.h lt_hid, linkpos.c actor_hid's path); key 0 = only the exe call, the same arguments
+// (s292 losthit) with edmgsend on, the enemy's life (+0x848) before this hit goes with it (edc_stuck's kill test); else -1
+static bool rd_ok(uint64_t a, size_t n);  // (below)
+static int body_actor_name(uint64_t actor, char *buf, int n);  // (below)
+static void sora_dmg_q(uint64_t actor, int n, int f54, int f40, bool ex) {
+    if (net_edmg_carry_wanted()) {
+        char nm[48] = {0};
+        if (g_net_edmg_send) body_actor_name(actor, nm, (int)sizeof nm);
+        net_edmg_local_n(actor, lt_hid(actor), n, f54, ex ? f40 : 0, g_net_edmg_send && rd_ok(actor + 0x848, 4) ? *(const int32_t *)(uintptr_t)(actor + 0x848) : -1, nm);
+    }
+    if (ex) linkpos_damage_enemy_ex(actor, n, f54, f40);
+    else linkpos_damage_enemy(actor, n, f54);
+}
+#define linkpos_damage_enemy(a, n, f) sora_dmg_q((a), (n), (f), 0, false)
+#define linkpos_damage_enemy_ex(a, n, f, e) sora_dmg_q((a), (n), (f), (e), true)
 // (mp Task 8) which of our fx handles the remote has a copy of (its event seq): their moves / kills go to it too
 // (final review I1: a kill / fade not yet sent moves to the spill, net_fxo_reuse)
 static void net_fxo_spawned(int h, int ev) { net_fxo_reuse(NET.fxo, h, ev); }
@@ -818,13 +837,13 @@ static int g_ffps = -1;
 static int g_ffin = -1;
 static const char *ffps_path(const char *p) {
     p = sora_path(p);
-    if (g_ffps < 0) { const char *e = getenv("SORA_FFPS"); g_ffps = !(e && *e == '0'); }
+    if (g_ffps < 0) { char e[16] = ""; DWORD r = GetEnvironmentVariableA("SORA_FFPS", e, sizeof e); g_ffps = !(r > 0 && r < sizeof e && e[0] == '0'); }
     if (!g_ffps || !p || !strstr(p, "/final_")) return p;
     static char buf[4][300]; static int i;
     char *b = buf[i++ & 3];
     size_t n = strlen(p);
     if (n < 4 || n + 5 >= sizeof buf[0] || strcmp(p + n - 4, ".bin")) return p;
-    if (g_ffin < 0) { const char *e = getenv("SORA_FFIN"); g_ffin = !(e && *e == '0'); }
+    if (g_ffin < 0) { char e[16] = ""; DWORD r = GetEnvironmentVariableA("SORA_FFIN", e, sizeof e); g_ffin = !(r > 0 && r < sizeof e && e[0] == '0'); }
     if (g_ffin && strstr(p, "/final_hits_")) {
         memcpy(b, p, n - 4), memcpy(b + n - 4, "_s92.bin", 9);
         if (GetFileAttributesA(b) != INVALID_FILE_ATTRIBUTES) return b;
@@ -1374,7 +1393,9 @@ static int fire_world_remote(const float c[3], bool last, bool burst, float r, f
     if (!g_fire_world || !linkpos_world_frame() || g_loading || !NET.driven || NET.loading) return -1;
     if (!fire_fns()) return -2;
     if (r < 0.05f) r = 0.05f;
+    if (r > 10.0f) r = 10.0f;  // (neon #14 Part 2)
     if (h < 0.05f) h = 0.05f;
+    if (h > 10.0f) h = 10.0f;
     fire_world_body(c, last, burst, r, h, who == 0 ? "sora" : who == 1 ? "donald" : "other", true, res);
     return 0;
 }
@@ -2504,6 +2525,7 @@ static void pad_tap(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t 
     // (s117 review) the KO choice screen owns the pad (Sora saw it in g_held above); + / - / the camera stick stay BotW's
     if (g_mc_pad_ms && GetTickCount64() - g_mc_pad_ms < 150 && !*(volatile uint32_t *)(uintptr_t)PAUSE_STATE)
         *b &= ~(0x3dfull | BTN_MENU), *lx = *ly = 0;  // (A B X Y, L-stick click, L R ZL ZR as linkpos's block + the d-pad)
+    *b |= lh_pad_a(now);  // (s309 mount: LAB-ONLY `labhorse ride`, after Sora read the pad: BotW's A only, never Sora's attack)
     camp_pad(b, lx, ly, rx, ry, now);  // (s78 camp: last of all)
 }
 
@@ -3530,6 +3552,7 @@ static int menu_tick(uint64_t *press, uint64_t held, float kh) {
 
 // The playing cast: its magic_cast frame (trigger 17 whose param = the motion id; A362 / A364 carry two)
 static struct { int spell; float cast_at; bool fired; int fx_cast; } C = {-1, 0, false, -1};
+#include "sora_abil_use.h"  // (s293 polish1: Scan / Leaf Bracer / Magic Lock-On did nothing; keys scangate / leafbracer / maglockon, OFF)
 // the cast glow's place: the Keyblade tip (KH2 bind 0x4003). GUESS: the cast slots have no blade segments in
 // sora_hits.bin, so 110 cm up and 50 cm ahead of the feet
 static void cast_tip(const float feet[3], float to_u, float out[3]) {
@@ -4285,10 +4308,16 @@ static struct {
     ULONGLONG last_log;
     bool timeout;
 } GT;
+// (s307 gotosafe) the landing settle after a safe goto's drop (sora_gotosafe.h): a slow fall instead of the release; never on
+// with "set gotosafe 0"; its clock end is a safety net (the stay check turns it off)
+static bool g_gsf_settle;
+static ULONGLONG g_gsf_settle_end;
+static float g_gsf_settle_vy;
+static bool gsf_settling(void) { return g_gsf_settle && GetTickCount64() < g_gsf_settle_end; }
 static void drive_off(void) {
-    if (GT.on || g_dbm_clip) {  // (s143: No Clip holds zero velocity too)
+    if (GT.on || g_dbm_clip || gsf_settling()) {  // (s143: No Clip holds zero velocity too)
         linkpos_set_velocity(true, 0, 0);
-        linkpos_set_velocity_y(true, 0);
+        linkpos_set_velocity_y(true, GT.on || g_dbm_clip ? 0 : g_gsf_settle_vy);
         return;
     }
     linkpos_set_velocity(false, 0, 0);
@@ -5766,11 +5795,13 @@ static bool is_live_set(const char *key, int v);
 __declspec(dllexport) void sora_mod_unload(void) {  // (the old copy, before the new one's first frame)
     esa_unload(&g_esa);  // (s175: a running R2 attack is left with the exe Cpu before this copy goes; sora_mod_unload runs inside linkpos_frame via sora_frame -> load)
     np_unload();  // (s289 nopause: a world let run behind a menu is stopped again before this copy goes)
+    nmfx_unload();  // (s292 magfx: a friend's Magnesis beam / highlight never outlives this copy)
     g_wd_stop = 1;
     avatar_off();       // (mp: the new copy re-poses it)
     net_party_off();    // (mp slice 3: ... and his Donald + Goofy)
     net_set_on(false);  // (mp: BYE + the port free for the new copy)
     net_melty_unload(); // (s188: ... and out of the Melty room, its client ended)
+    net_dns_unload();   // (s306 dns: the peer-name worker stopped, or this copy pinned while a lookup is stuck)
     g_invdiag = 0;  // (s100: the diag thread must be gone before this DLL copy is unloaded)
     for (int w = 0; w < 100 && g_invdiag_thr; w++) Sleep(50);
     g_invsora = 0;
@@ -6225,7 +6256,9 @@ static const struct { const char *what; float lynel[3], spot[3]; } GT_LYNEL[3] =
     {"I-2 Middle", {3637.0f, 127.94f, -2965.5f}, {3637.0f, 128.4f, -2990.5f}},
 };
 #define GT_ABOVE 4.0f
+#include "sora_gotosafe.h"  // (s307 gotosafe: live "set gotosafe 1" = target test, ring search, stay check; 0 = this goto as before)
 static void goto_start(const float p[3], float x, float y, float z, const char *why) {
+    gsf_on_start(x, y, z);  // (s307 gotosafe; off: nothing)
     GT.on = true, GT.timeout = false;
     GT.tgt[0] = x, GT.tgt[1] = y, GT.tgt[2] = z;
     GT.hold[0] = x, GT.hold[1] = y + GT_ABOVE, GT.hold[2] = z;
@@ -6239,7 +6272,7 @@ static void goto_start(const float p[3], float x, float y, float z, const char *
         why, p[0], p[1], p[2], x, y, z, GT_ABOVE);
 }
 static void goto_tick(const float p[3]) {
-    if (!GT.on) return;
+    if (!GT.on) { gsf_stay_tick(p); return; }  // (s307 gotosafe: the stay check after the drop; off: nothing)
     ULONGLONG now = GetTickCount64();
     uint64_t wf = linkpos_world_frame();
     float e[3] = {GT.hold[0] - p[0], GT.hold[1] - p[1], GT.hold[2] - p[2]};
@@ -6256,6 +6289,8 @@ static void goto_tick(const float p[3]) {
         GT.ok0 = 0;
     }
     if (hit) GT.lasth = h[1];
+    gsf_hold_tick(p, hit, now);  // (s307 gotosafe: held in water? a running ring search; off: nothing)
+    if (hit && GT.ok0 && now - GT.ok0 >= 1000 && gsf_hold_gate(p, h, n, now)) return;  // (s307 gotosafe: not safe yet; off: false)
     if (hit && GT.ok0 && now - GT.ok0 >= 1000) {
         linkpos_move(0, h[1] + 0.1f - p[1], 0);
         GT.on = false;
@@ -6266,6 +6301,9 @@ static void goto_tick(const float p[3]) {
         party_live("warp");
         LOG("[goto] DONE after %llu ms, %d corrections: placed at %.2f %.2f %.2f (ray hit %.2f + 0.1, %.2f m from the spot), released, party warped\n",
             (unsigned long long)(now - GT.t0), GT.nmv, p[0], h[1] + 0.1f, p[2], h[1], err);
+        EV_LOG("goto.done", "ms=%llu corr=%d pos=%.2f,%.2f,%.2f err=%.2f",
+               (unsigned long long)(now - GT.t0), GT.nmv, p[0], h[1] + 0.1f, p[2], err);
+        gsf_dropped(p[0], h[1] + 0.1f, p[2], now);  // (s307 gotosafe: the stay check starts; off: nothing)
         return;
     }
     if (now - GT.t0 > 20000) {  // (s113: it stayed held forever + this line never logged: the 2 s log below reset last_log first)
@@ -6428,6 +6466,7 @@ static void live_poll(const float p[3], uint64_t present) {
             else if (!strcmp(key, "botwpic")) g_botwpic = v != 0, LOG("[sora] live: botwpic %d (BotW item pictures in the Equipment page %s)\n", g_botwpic, g_botwpic ? "on" : "off");
             else if (!strcmp(key, "eqlayout")) g_eqlayout = v != 0, eq_layout_apply(), LOG("[sora] live: eqlayout %d (Equipment page text: %s; eqtx %d eqvx %d)\n", g_eqlayout, g_eqlayout ? "the #63 places, 8 picker rows" : "the old places, 9 picker rows", g_eqtx, g_eqvx);  // (eqlayout #63)
             else if (!strcmp(key, "eqarmor")) g_eqarmor = v != 0, LOG("[sora] live: eqarmor %d (Equipment Armor rows: %s)\n", g_eqarmor, g_eqarmor ? "pick / take off pieces" : "show only (s120)");
+            else if (!strcmp(key, "armfix")) g_armfix = v != 0, LOG("[sora] live: armfix %d (KH2 menu open: %s)\n", g_armfix, g_armfix ? "a slot with several worn armor marks keeps one" : "no repair (as before s293)");  // (s293 armor)
             else if (!strcmp(key, "dbgtext")) g_dbgtext = v != 0, LOG("[sora] live: dbgtext %d (Debug page help: %s)\n", g_dbgtext, g_dbgtext ? "debug_menu_text.txt when it has the row" : "built-in");  // (#51)
             else if (!strcmp(key, "eqtabs")) g_eqtabs = v != 0, LOG("[sora] live: eqtabs %d (Equipment picker: %s)\n", g_eqtabs, g_eqtabs ? "Keyblades / BotW Weapons tabs, L1 / R1" : "one list (s128)");
             else if (!strcmp(key, "eqlook")) g_eqlook = v != 0, LOG("[sora] live: eqlook %d (Equipment page: %s)\n", g_eqlook, g_eqlook ? "vanilla KH2 look" : "the old Customize-style page");
@@ -6803,7 +6842,9 @@ static void live_poll(const float p[3], uint64_t present) {
             else if (bb_live_set(key, v)) {}  // (s217 world: barrelboom / barrelboomlog)
             else if (kbbeam_live_set(key, v)) {}  // (s216 beam: kbbeam kbbeamlog kbbeamtest kbbeamspd kbbeamrange kbbeamr kbbeampow kbbeamcone kbbeamturn kbbeamfin kbbeamwall)
             else if (mm_live_key(key, v)) {}  // (s268: mmicons / mmfake / mmlog; s269: mmhide / mmhidem / mmprobe)
+            else if (pab_live_key(key, v)) {}  // (s293 polish1: scangate / leafbracer / maglockon / pablog)
             else if (warp_live_key(key, v)) {}  // (s269 warpcore: warplog / warpnet / warpnx / warpny)
+            else if (gsf_live_key(key, v)) {}  // (s307 gotosafe: gotosafe / gotosafelog / gotosafen / gotosafer1..8 / gotosafestay ...)
             else if (fmw_live_key(key, v)) {}  // (s272 4b: fmprobe)
             else if (du_live_key(key, v)) {}  // (s272 duel: duel / duellog / duelring / duelringpct / duelnear / dueltime / duelchase / duelfake*)
             else if (net_live_set(key, v)) {}  // (mp: net / netloop / netport)  // (s102 invsora / isx / isy / iss / isface / isyaw / ismask / isopa / isreq)
@@ -8027,6 +8068,7 @@ static int sora_clock_in_world(void) {
 #include "sora_duel.h"  // (s272 duel, co-op item 6: duels between two players, default OFF; du_frame after warp_tick, du_input before rc_tick)
 #include "sora_duelmenu.h"  // (s289 duelmenu: page 2's "Duel" slot + list, live duelmenu default 1 since s290; hooks in sora_summon_menu.h, sora_meals.h)
 #include "sora_revive.h"  // (s289 revive, co-op item 7: a KO with a live friend in the room = DOWNED, he revives you by standing close; live revive default 0)
+#include "sora_dbgcoop.h"  // (s293 dbgcoop: the Debug page's Co-op Tests rows: session-only key switches, net status, Warp to Friend / lab spots; dbc_world_tick after goto_tick)
 // (s85 slice 5) the picked Keyblades to every Sora body (base, Valor, Wisdom) each frame: cheap, and it follows slot
 // loads, hot reloads and body switches without hooks. An exe before s85 (no sora_draw_actor_blade) -> logged once,
 // the model stays the bake's default (stats + ability still change).
@@ -8184,6 +8226,7 @@ __declspec(dllexport) void sora_mod_frame(void) {
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
     g_drv_frame++;  // (s170 bonedraw: the stamp of g_rcap)
+    g_ev_frame = g_drv_frame;  // (neon W3: frame counter for EV log lines)
     mark_poll();  // (s111: F5 marks work in every state, before the body's early returns)
     pcap_begin();  // (mp slice 3: a party draw record is only good for the frame it was drawn in)
     px_frame_begin();  // (s194 promptx: the body's driving path marks this frame)
@@ -8450,6 +8493,9 @@ static void sora_mod_frame_body(void) {
     NET.driven = true;  // (mp: this frame's SNAP carries Link's position; else NF_LOADING, sora_mod_frame -> net_frame)
     live_poll(p, present);
     goto_tick(p);  // (s108 b20-lynel: the held long teleport)
+#if SORA_COOPDBG
+    dbc_world_tick(p);  // (s293 dbgcoop: the Debug page's Co-op Tests: loss windows, a queued warp / Blood Moon after goto_tick)
+#endif
     probe_tick(present, p);  // (s85g: the item popup probe)
     chestev_tick(present, p);  // (s94 b8-chestev)
     sk_recon_tick(present);  // (s93 b7-runes: R1 rune flags / R2 R3 logs, off unless "set slaterec")
@@ -9393,7 +9439,7 @@ static void sora_mod_frame_body(void) {
         int m = rag > 0 ? (front ? MOT_BLOW_FRONT : MOT_BLOW_BACK)
               : ACT_AIR(S.act) && (S.jh > 0 || S.act != ACT_JUMP) ? (front ? MOT_AIR_FLINCH_FRONT : MOT_AIR_FLINCH_BACK)
               : (front ? MOT_FLINCH_FRONT : MOT_FLINCH_BACK);
-        if (mot_of(m)) {
+        if (mot_of(m) && !(!mk_hit && pab_cure_hit_kept(S.special == SP_MAGIC && C.spell == SPELL_CURE, rag))) {  // (s293 leafbracer)
             play(m), S.special = SP_DAMAGE, S.act = ACT_IDLE, S.takeoff = 0, S.req_set = false, S.air_frames = 0;
             S.d74 = S.d75 = 0, gl_from_motion = -1, g_gl_tail = false;  // (a hit while gliding: KH2 leaves 17/18,
                                                                          //  f120 &= ~0x70000)
@@ -9633,6 +9679,7 @@ static void sora_mod_frame_body(void) {
             if (lk->life > seen[i].max) seen[i].max = lk->life;
             lmax = seen[i].max;
         }
+        if (lk) lmax = pab_gauge_max(lk->actor, lk->duel, lmax);  // (s293 scangate: OFF = lmax unchanged)
         sora_hud_enemy(lmax > 0 ? (float)lk->life : 0, (float)lmax);
     }
     // (s73) Wisdom moves while it shoots (KH2): the stick keeps steering his momentum through SP_ATTACK
@@ -9733,6 +9780,7 @@ static void sora_mod_frame_body(void) {
                 C.fx_cast = CAST_FX[cast] ? sora_fx_event(CAST_FX[cast], tp, S.face, to_u) : -1;
                 C.spell = cast, C.cast_at = cast_frame(S.mot, fin ? sp->finish : sp->motion), C.fired = false;
                 if (fin && C.cast_at <= 0) C.cast_at = cast_frame(S.mot, sp->motion);
+                pab_cast_lock(tg, ntg, cast);  // (s293 maglockon: OFF = nothing)
                 turn_to_lock_once(tg, ntg);
                 M.dead = 8, M.sub = -1, M.cursor = 0, M.sub_cursor = 0;  // re:0x3B21D0: executed
                 LOG("[sora] cast %s%s (cmd %d, motion %d slot %d, cast frame %.0f, hit %d, MP %.0f)\n", sp->name,
@@ -9996,7 +10044,7 @@ static void sora_mod_frame_body(void) {
     bool vy_on = ACT_AIR(S.act);
     air_carry(vy_on, GT.on);  // (airnoride: no ground carry in the air; before the velocity below reaches linkpos)
     if (!vy_on && slope_follow(p, vx, vz, &vy)) vy_on = true;  // (s64: uphill at full speed)
-    if (GT.on || g_dbm_clip || (S.special == SP_DAMAGE && !is_free) || nox_win) drive_off();  // (goto hold: zero velocity) BotW's hit push / ragdoll / pick up moves him
+    if (GT.on || g_dbm_clip || gsf_settling() || (S.special == SP_DAMAGE && !is_free) || nox_win) drive_off();  // (goto hold: zero velocity) BotW's hit push / ragdoll / pick up moves him
     else linkpos_set_velocity(true, vx, vz), linkpos_set_velocity_y(vy_on, vy);  // (the y servo on for the glide too)
     if (!((S.special == SP_DAMAGE && !is_free) || nox_win)) link_face();  // (s87c link face: ground / air only; set linkface 0 = off)
     du_mag_drive(p, kh, to_u);  // (s289 duelmagnet: a Magnet pull on us replaces the velocity above + holds the pose, sora_duel.h; none = nothing)

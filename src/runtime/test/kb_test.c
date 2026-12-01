@@ -12,6 +12,7 @@ int main(void) {
     CHECK(kb[KB_MAIN] == 0x29 && kb[KB_VALOR] == 0x1e0);
     CHECK(kb_pack(kb) == 0x01e00029u);
     CHECK(kb_load(0, 0xdeadbeef, b) == 0 && b[KB_MAIN] == 0x29 && b[KB_VALOR] == 0x1e0);
+    CHECK(!strcmp(kb_name(KB_KINGDOM_KEY), "Kingdom Key") && !strcmp(kb_name(0x777), "?"));  // (s293) the log name; also clears the unused kb_name warning
     // roundtrip
     kb[KB_MAIN] = 0x2b, kb[KB_VALOR] = 0x2a;
     CHECK(kb_unpack(kb_pack(kb), b) == 0 && b[KB_MAIN] == 0x2b && b[KB_VALOR] == 0x2a);

@@ -75,7 +75,7 @@ static void net_warp_ask_tick(uint64_t now) {
         if (NETW.hk.on_spot) NETW.hk.on_spot(NETW.k, NULL);
         return;
     }
-    int a = wa_step(now, NETW.t0, &NETW.next, NET.melty);
+    int a = wa_step(now, NETW.t0, &NETW.next, net_rel_path());  // (s292: or the UDP reliable layer)
     if (a == WAA_GIVE_UP) {
         NETW.asking = false;
         if (NETW.hk.on_spot) NETW.hk.on_spot(NETW.k, NULL);

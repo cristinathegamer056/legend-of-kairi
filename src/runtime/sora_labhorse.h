@@ -11,6 +11,10 @@
 //   labhorse stam 0|1          1 = Link's stamina held full while he rides (a wild horse bucks while his stamina lasts: GUESS
 //                              that a full wheel always outlasts it); 0 (default) = as BotW
 //   labhorse diag              one line: our horse, the ride (state word + PlayerInfo's horse link), the horses near
+//   labhorse ride              (s309 mount) Link mounts our lab horse (else the nearest loaded one within 150 m) by himself: per
+//                              try the horse is put at his side again, then BotW's A with Link's pad open (the pick-up try's
+//                              window, as the pad's Triangle does); up to 4 tries, ~1.3 s each. No pad, no focus needed (an
+//                              unfocused copy gets the A from the exe's input_inject_buttons). Log: "ride: mounted" / "no mount"
 // GUESS (not seen in game yet): that a horse made this way (no map object, no stable) has its AI and can be mounted (a wild
 // horse: A from its side, then it bucks until calm; soothe = L); that the riding bit / PlayerInfo +0x78 mHorseLink (zeldaret
 // actPlayerInfo.h, 1.5.0) name the ridden horse; that +X of his yaw is a side he can mount from (try the other with `here`).
@@ -38,6 +42,8 @@ static struct {
     char name[LH_NAME_MAX];
     bool stam, rides, held_told;
     uint32_t sw;
+    LhRide ride;              // (s309 mount: `labhorse ride`, sora_labhorse_core.h)
+    bool ride_inj;            // (this try's A went in by the exe's injection: an unfocused copy)
 } LH;
 
 static uint64_t lh_x0(uint64_t fn, uint64_t x0) {  // fn(x0) -> x0 (game thread only)
@@ -75,7 +81,7 @@ static bool lh_put(uint64_t a, const char *why) {
     float lm[12], m[12], hm[12];
     if (!la || !no_mtx(la, lm)) { LOG("[labhorse] %s: no Link matrix, not moved\n", why); return false; }
     lh_side_mtx(lm, m);
-    if (no_rd8(a + 0x64) != 1) no_call(NOB.wake, a, NULL);  // (asleep / far: woken first, as netobjs' moves)
+    if (!no_wake(a, "labhorse")) { LOG("[labhorse] %s: not moved (wake guard)\n", why); return false; }  // (asleep / far: woken first, as netobjs' moves)
     bool own = false, ok = no_warp(a, m, &own);
     if (!ok) ok = no_call(NOB.set_mtx, a, m);
     float d = no_mtx(a, hm) ? no_d3((const float[3]){hm[3], hm[7], hm[11]}, (const float[3]){lm[3], lm[7], lm[11]}) : -1;
@@ -164,6 +170,87 @@ static void lh_diag(void) {
         LH.pending ? "loading" : "none", ride ? "RIDES" : "does not ride", sw, pih ? lh_nm(pih) : "nothing", (unsigned long long)pih,
         pih && pih == LH.horse ? " (= ours)" : "", LH.stam ? "on" : "off", n, n ? hl : " none");
 }
+// ---- (s309 mount) `labhorse ride`
+// The exe's button injection (hle/input.c input_inject_buttons: the s131 save point's tab jump) and its focus test. An UNFOCUSED
+// lab copy never runs the pad tap (input.c fill_state calls the filter only with the focus) and never blocks Link's pad: there the
+// A goes in by the injection and BotW reads it as is. A FOCUSED copy gets it from lh_pad_a in pad_tap instead, after Sora read the
+// pad (Sora never sees it as his attack; the injection there would reach Sora first). NULL (an older exe) = focused copies only.
+static void (*lh_inj)(uint64_t mask, int frames);
+static bool (*lh_focus)(void);
+static void lh_bind_inj(void) {
+    static int tried;
+    if (tried) return;
+    tried = 1;
+    lh_inj = (void (*)(uint64_t, int))(void *)GetProcAddress(GetModuleHandleA(NULL), "input_inject_buttons");
+    lh_focus = (bool (*)(void))(void *)GetProcAddress(GetModuleHandleA(NULL), "input_window_focused");
+}
+// pad_tap (the input thread, after Sora's own read of the pad): BotW's A while a ride try holds it. Idle = one compare
+static uint64_t lh_pad_a(uint64_t now) {
+    return LH.ride.ph == LR_WATCH && lh_ride_a(&LH.ride, now) && !*(volatile uint32_t *)(uintptr_t)PAUSE_STATE ? BTN_ATTACK : 0;
+}
+// Sora stands idle on the ground and no climb / pick-up window is open (the X path's own conditions, sora.c's climb try)
+static bool lh_ride_idle(uint64_t present) {
+    return S.act == ACT_IDLE && !S.special && !S.air_frames && linkpos_link_state() == LINK_GROUND && present >= g_climb_until && !SKT.riding;
+}
+// our horse's distance from Link and where it stands from his facing (deg, 0 = ahead, 90 = his side). -1 = no horse
+static float lh_horse_d(float *deg) {
+    *deg = 0;
+    if (!lh_alive()) return -1;
+    uint64_t la = no_link_actor();
+    float lm[12], hm[12];
+    if (!la || !no_mtx(la, lm) || !no_mtx(LH.horse, hm)) return 99;  // (no matrix this frame: "far" = put again)
+    float dx = hm[3] - lm[3], dz = hm[11] - lm[11], fl = sqrtf(lm[2] * lm[2] + lm[10] * lm[10]), hl = sqrtf(dx * dx + dz * dz);
+    if (fl > 1e-3f && hl > 1e-3f) *deg = acosf(fmaxf(-1, fminf(1, (lm[2] * dx + lm[10] * dz) / (fl * hl)))) * 57.29578f;
+    return no_d3((const float[3]){hm[3], hm[7], hm[11]}, (const float[3]){lm[3], lm[7], lm[11]});
+}
+static void lh_ride_tick(void) {
+    uint64_t present = vk_frame_counter();
+    uint32_t sw;
+    float deg, d = lh_horse_d(&deg);
+    bool ride = lh_riding(&sw);
+    LrAct a = lh_ride_step(&LH.ride, present, ride, lh_ride_idle(present), d);
+    float secs = (present - LH.ride.begin) / 60.0f;
+    switch (a) {
+    case LRA_PUT: lh_put(LH.horse, "ride"); break;
+    case LRA_OPEN:  // (the X path's no-wall pick-up try, sora.c: Link's pad open, Sora's drive off; no X pulse)
+        g_climb_air = 0, g_climb_nox = 1, g_climb_until = present + CLIMB_TRY;
+        LH.ride_inj = false;
+        LOG("[labhorse] ride: try %d of %d: %s %.2f m from Link (%.0f deg off his facing); Link's pad open, BotW's A for %d presents (%s)\n",
+            LH.ride.tries, LH_RIDE_TRIES, LH.name, d, deg, LH_RIDE_A_LEN,
+            lh_focus && !lh_focus() ? (lh_inj ? "unfocused: the exe's injection" : "unfocused and no injection in this exe: NO A") : "focused: the pad tap");
+        break;
+    case LRA_RODE: LOG("[labhorse] ride: mounted %s on try %d (%.1f s, state %#x)\n", LH.name, LH.ride.tries, secs, sw); break;
+    case LRA_NO_HORSE: LOG("[labhorse] ride: stopped, the horse is gone (labhorse = a new one)\n"); break;
+    case LRA_NOT_IDLE: LOG("[labhorse] ride: refused, Sora did not stand idle on the ground for %d presents\n", LH_RIDE_IDLE_MAX); break;
+    case LRA_GAVE_UP:
+        LOG("[labhorse] ride: no mount after %d tries (%.1f s; %s %.2f m from Link, %.0f deg; Link state %#x): the pad mounts it, or labhorse ride again\n",
+            LH.ride.tries, secs, LH.name, d, deg, sw);
+        break;
+    default: break;
+    }
+    // an unfocused copy: the A by the exe's injection, a slice per world frame (s310 nits 4: a menu that opens stops it within
+    // LH_INJ_SLICE presents; this tick does not run while paused)
+    int k = LH.ride.ph == LR_WATCH && lh_inj && lh_focus && !lh_focus() ? lh_inj_slice(&LH.ride, present) : 0;
+    if (k > 0) lh_inj(BTN_ATTACK, k), LH.ride_inj = true;
+}
+static void lh_ride_start(void) {
+    uint32_t sw;
+    if (lh_riding(&sw)) { LOG("[labhorse] ride: Link already rides (state %#x)\n", sw); return; }
+    if (!lh_alive()) {  // (no lab horse: the nearest loaded one, as `here`)
+        uint64_t ha[LH_MAXH];
+        const char *hn[LH_MAXH];
+        float hp[LH_MAXH][3], me[3], d = 0;
+        int n = lh_horses(ha, hn, hp, me), i = lh_nearest(me, (const float (*)[3])hp, hn, NULL, n, LH_NEAR_M, &d);
+        if (i < 0) { LOG("[labhorse] ride refused: no lab horse and no loaded horse within %.0f m (labhorse = make one)\n", LH_NEAR_M); return; }
+        lh_adopt(ha[i], false);
+        LOG("[labhorse] ride: no lab horse, the nearest loaded one: %s %.1f m away\n", hn[i], d);
+    }
+    lh_bind_inj();
+    lh_ride_begin(&LH.ride, vk_frame_counter());
+    LOG("[labhorse] ride: %s (%s), up to %d tries of BotW's A at its side (lab only; window %s%s)\n", LH.name, LH.ours ? "made by us" : "the field's",
+        LH_RIDE_TRIES, lh_focus ? (lh_focus() ? "focused" : "not focused") : "focus unknown", lh_inj ? "" : ", no injection in this exe");
+}
+
 static void lh_run(uint64_t now) {
     switch (LH.cmd) {
     case LH_SPAWN: lh_spawn(now); break;
@@ -175,6 +262,7 @@ static void lh_run(uint64_t now) {
         else if (lh_alive()) LOG("[labhorse] off: %s is the field's (moved, not made by us): left as it is\n", LH.name);
         else if (!LH.pending) LOG("[labhorse] off: no lab horse\n");
         LH.horse = 0;
+        if (LH.ride.ph != LR_OFF) lh_ride_stop(&LH.ride), LOG("[labhorse] off: the ride command stopped too\n");
         break;
     }
     case LH_HERE:
@@ -197,6 +285,7 @@ static void lh_run(uint64_t now) {
         LOG("[labhorse] stam %d: %s\n", LH.stam, LH.stam ? "Link's stamina held full while he rides (lab only)" : "stamina as BotW");
         break;
     case LH_DIAG: lh_diag(); break;
+    case LH_RIDE: lh_ride_start(); break;
     default: break;
     }
 }
@@ -208,7 +297,7 @@ static bool lh_live_line(const char *ln) {
     LhCmd c = lh_parse(ln, name, &arg);
     if (c == LH_NONE) return false;
     if (c == LH_BAD) {
-        LOG("[labhorse] live: \"%s\" not understood: labhorse [GameRomHorseNN|GameROMMotorcycle] | here | near [m] | off | stam 0|1 | diag\n", ln);
+        LOG("[labhorse] live: \"%s\" not understood: labhorse [GameRomHorseNN|GameROMMotorcycle] | here | near [m] | off | stam 0|1 | diag | ride\n", ln);
         return true;
     }
     if (LH.cmd != LH_NONE) LOG("[labhorse] live: %s dropped for %s (one at a time)\n", LH_CMD_TXT[LH.cmd], LH_CMD_TXT[c]);
@@ -220,17 +309,19 @@ static bool lh_live_line(const char *ln) {
 
 // every frame, after warp_tick (the game thread, inside the mod frame). Idle (no labhorse line yet) = nothing
 static void lh_tick(uint64_t now) {
-    if (LH.cmd == LH_NONE && !LH.pending && !LH.stam && !LH.horse) return;
+    if (LH.cmd == LH_NONE && !LH.pending && !LH.stam && !LH.horse && LH.ride.ph == LR_OFF) return;
     no_bind();
     if (!lh_rows()) {
         if (LH.cmd != LH_NONE) LOG("[labhorse] refused: %s\n", no_rows_txt("labhorse"));
         LH.cmd = LH_NONE, LH.pending = false, LH.stam = false, LH.horse = 0;
+        lh_ride_stop(&LH.ride);
         return;
     }
     uint32_t ps = NOB.ss && NOB.ss->pause_state ? no_rd32(NOB.ss->pause_state) : 0;  // (loot's test: 0 playing, 2 the pause menu / map)
     bool frame = NOB.api->in_frame() && !g_loading && !TITLE.on && ps == 0;
     if (LH.cmd != LH_NONE && !frame && now - LH.cmd_at > LH_FRAME_MS)
         LOG("[labhorse] %s refused: no game-thread world frame for %d s (loading / title / paused?)\n", LH_CMD_TXT[LH.cmd], LH_FRAME_MS / 1000), LH.cmd = LH_NONE;
+    if (!frame && LH.ride.ph != LR_OFF && (g_loading || TITLE.on)) lh_ride_stop(&LH.ride), LOG("[labhorse] ride: stopped by a load / the title\n");
     if (!frame) return;
     if (LH.cmd != LH_NONE) {
         LhCmd c = LH.cmd;
@@ -238,6 +329,7 @@ static void lh_tick(uint64_t now) {
         if (LH.cmd == c) LH.cmd = LH_NONE;
     }
     if (LH.pending) lh_pending(now);
+    if (LH.ride.ph != LR_OFF) lh_ride_tick();  // (s309 mount)
     if (LH.horse && !lh_alive()) LOG("[labhorse] our lab horse %s is gone (the game removed it: a load / too far?)\n", LH.name), LH.horse = 0;
     uint32_t sw;
     bool ride = lh_riding(&sw);

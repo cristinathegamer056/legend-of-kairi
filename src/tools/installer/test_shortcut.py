@@ -74,9 +74,12 @@ def test_install_folder(base):
         print("OK   install-folder shortcuts: %s" % name)
 
 
-def fake_release(base):
+def fake_release(base, multi=True):
     rel = os.path.join(base, "release & co")
     os.makedirs(os.path.join(rel, "bin"))
+    if multi:   # (s293 twopkg) the multiplayer download (manifest.json "multiplayer": true); no manifest = the single-player one
+        with open(os.path.join(rel, "manifest.json"), "w") as f:
+            f.write('{"release": "Legend of Kairi", "version": "0.3.0-alpha", "multiplayer": true}')
     for n in gameside.NEEDED:
         with open(os.path.join(rel, "bin", n), "wb") as f:
             f.write(b"x")
@@ -103,7 +106,7 @@ def test_failure_never_fails_install(base):
             r = gameside.install_game_side(rel, sw, logs.append, release=rel)
         finally:
             setattr(gameside, attr, old)
-        assert r["shortcuts"] == [] and os.path.isfile(r["solo"]) and "multi" not in r, (attr, r)
+        assert r["shortcuts"] == [] and os.path.isfile(r["solo"]) and os.path.isfile(r["multi"]), (attr, r)   # (s292: Multiplayer is back)
         miss = [l for l in logs if "could not make the shortcut" in l]
         assert len(miss) == len(gameside.SHORTCUTS) and all(len(l.splitlines()) == 1 for l in miss), (attr, logs)
         assert not any(os.path.exists(os.path.join(rel, lnk)) for lnk, _, _ in gameside.SHORTCUTS)

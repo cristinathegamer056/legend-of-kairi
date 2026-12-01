@@ -56,7 +56,7 @@ static bool net_duel_send(int k, const NetDuelMsg *m, uint64_t now) {
     if (n <= 0) return false;
     net_send_to(NET.slot[k].ip, NET.slot[k].port, b, n);
     NETD.st.tx[c.op]++;
-    if (!NET.melty && c.op != NDO_ASK && c.op != NDO_RING) {
+    if (!net_rel_path() && c.op != NDO_ASK && c.op != NDO_RING) {  // (s292: the UDP reliable layer resends itself)
         for (int i = 0; i < NETD_RS; i++)
             if (!NETD.rs[i].left) {
                 NETD.rs[i].k = k, NETD.rs[i].player = NET.slot[k].p.player, memcpy(NETD.rs[i].b, b, (size_t)n), NETD.rs[i].n = n;
@@ -78,7 +78,7 @@ static void net_duel_tick(uint64_t now) {
     for (int i = 0; i < NETD_RS; i++) {
         if (!NETD.rs[i].left || now < NETD.rs[i].at) continue;
         int k = NETD.rs[i].k;
-        if (net_duel_slot_ok(k) && NET.slot[k].p.player == NETD.rs[i].player && !NET.melty) {
+        if (net_duel_slot_ok(k) && NET.slot[k].p.player == NETD.rs[i].player && !net_rel_path()) {
             net_send_to(NET.slot[k].ip, NET.slot[k].port, NETD.rs[i].b, NETD.rs[i].n);
             NETD.st.resent++;
             NETD.rs[i].left--, NETD.rs[i].at = now + DU_RESEND_MS;

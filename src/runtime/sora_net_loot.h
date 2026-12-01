@@ -19,6 +19,9 @@
 //     LT_REMOTE_KILL_MS, or the kill list has it as a friend's = his; our own kill from longer ago = killsync's re-kill on a reload
 //     ("old": its drops were shared then). Two games that both saw their own kill (the same instant): the LOWER player id keeps
 //     its drops, the other takes its back. A spawned enemy (HashId 0) lives in one game only: its drops are always that game's.
+//     (s309 kwloot, `set killworld 1` only) A death whose kill killworld HOLDS (world damage alone on an enemy a friend's game
+//     runs, his kill packet not here yet) is HELD: its drops wait unjudged until killworld's verdict (his kill came = his; none in
+//     killworldms = ours after all), then are judged as above (lt_held_settle). killworld 0 holds nothing: as before.
 //     A friend's kill takes our drops away only when HIS game shares loot (its NLO_STATE said netloot 1; asked on each join and
 //     when the key turns on): a friend with netloot 0 or an older build leaves every game its own drops of his kills, as today.
 //     Only what is plainly the enemy's is removed or shared: monster parts (Item_Enemy_*), an animal's meat (Item_Meat_*), rupees
@@ -51,6 +54,9 @@
 //                       one look every LT_SCAN_MS; nothing while the pause menu / map is open).
 //   set netlootlog 0|1  one line per event (a death and who it is, an item ours / removed / made here / picked up, a tie, a map
 //                       item); "net diag" gives one [loot] line either way (with what a look costs, in us).
+//   set netlootcatch 0|1  (s292 udpfollow) compiled default 0 = today. 1 = a friend's kill we know only from his kill list at
+//                       our (re)join keeps our drops of it when none of that enemy's drops are on the room's list (it died
+//                       while we were away: his game shared them with nobody). lt_catch_rule.
 // Exe side: the (s289 loot) rows of sora_sites.h (loot_*, plus s289 objs' objs_set_mtx / objs_wake and s288's drop_request; 1.9.0
 // only, 1.8.2 = 0 = netloot stays off there) need an EXE RELINK;
 // an exe without them says so in the key's line and does nothing. Everything else is this DLL (hot reload).
@@ -75,6 +81,7 @@
 #include <string.h>
 
 #include "sora_net_proto.h"
+#include "sora_wake_guard.h"
 
 #define LT_LIST_MAX 96          // GUESS: items on the room's list at once (PR: ONLINE_LOOT); full = a new one stays unshared
 #define LT_TOMB 128             // taken gids remembered: an ADD that comes after its TAKE (another sender's order) is dropped
@@ -110,12 +117,28 @@
 #define LT_LIST_AGE_MS (30ull * 60 * 1000)  // GUESS: nobody took it in 30 min: off the list here (it stays where it lies)
 #define LT_SCAN_MS 150          // GUESS: one look at the world this often (PR: every 3 / 9 frames)
 #define LT_MAKE_TRIES 5         // PR: a copy the game didn't make is asked for again, 5 times
+#define LT_ADD_PER_MIN 160      // (s292 mpsec) new items a minute from one game (a late join sends up to LT_LIST_MAX 96 at once)
 #define LT_ASK_PER_LOOK 8       // GUESS: actor requests per look (a join's 50 items load over a few looks)
 
 // ---- names (PR is_loot / players_own_item; map items: PR map_item, plus weapons lying in the world) ----
 static inline bool lt_players_own(const char *n) { return !strcmp(n, "Item_Conductor") || !strncmp(n, "Item_Magnetglove", 16); }
+// (s292 mpsec, checked s293 lootnames against OUR 1.9.0 ActorInfo.product.sbyml) actors that are no loot: a friend's packet never
+// makes a copy of one in our world. VERIFIED by the data (tag hashes = crc32 of the tag name):
+//  - "Important" tag (the only 5 Item_/Weapon_ actors with it): Weapon_Sword_070 (Master Sword), Weapon_Sword_056 (070's
+//    masterSwordSleepActorName = the dormant sword on the pedestal), Weapon_Sword_080 + _081 (no model, 6 KB stubs), Weapon_Bow_071 (Bow of Light)
+//  - Weapon_Sword_072 = 070's masterSwordTrueFormActorName (a stub, no model); Weapon_Sword_071 = GUESS (a 171 KB sword, attack 0, no price,
+//    no CanGetPouch tag: not an inventory item, kept refused; the ZeldaMods wiki calls it a Master Sword form)
+//  - not items at all: Item_Amiibo* (profile System, drop tables / the amiibo handler) and Item_CookSet* (profile MapDynamicActive: the pots)
+//  Champion / Ancient / "CannotSell" weapons are normal inventory weapons a player can drop: NOT refused (see the s293 report).
+static inline bool lt_story_only(const char *n) {
+    static const char *const names[] = {"Weapon_Sword_070", "Weapon_Sword_071", "Weapon_Sword_072", "Weapon_Sword_056",
+                                        "Weapon_Sword_080", "Weapon_Sword_081", "Weapon_Bow_071"};
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++)
+        if (!strcmp(n, names[i])) return true;
+    return !strncmp(n, "Item_Amiibo", 11) || !strncmp(n, "Item_CookSet", 12);
+}
 static inline bool lt_is_loot(const char *n) {
-    return n && (!strncmp(n, "Item_", 5) || !strncmp(n, "Weapon_", 7) || !strncmp(n, "PutRupee", 8)) && !lt_players_own(n);
+    return n && (!strncmp(n, "Item_", 5) || !strncmp(n, "Weapon_", 7) || !strncmp(n, "PutRupee", 8)) && !lt_players_own(n) && !lt_story_only(n);
 }
 // plainly an enemy's drop: its parts, an animal's meat, rupees, or what it held when it died (GUESS: the names)
 static inline bool lt_drop_class(const char *n, bool held_by_it) {
@@ -218,7 +241,37 @@ static inline bool lt_has_src_below(const LtList *L, uint32_t src, uint8_t me, u
 static inline bool lt_join_sends(uint8_t origin, uint8_t me, bool origin_here, bool leader) { return origin == me || (!origin_here && leader); }
 
 // ---- deaths ----
-enum { LTD_OWN = 0, LTD_REMOTE = 1, LTD_OLD = 2 };
+enum { LTD_OWN = 0, LTD_REMOTE = 1, LTD_OLD = 2, LTD_HELD = 3 };  // (HELD: s309 kwloot, never an index of st.deaths[]; lt_death_kind never returns it)
+// (s309 kwloot) a death that lt_death_kind calls ours, whose kill killworld holds (sora_net_killworld.h: world damage alone on an
+// enemy a friend's game runs, his kill packet not here yet): HELD = not judged yet; its drops wait until killworld resolves it (his
+// kill came = a friend's kill / no packet in killworldms = our kill after all). held is false with killworld 0 = exactly as before.
+static inline int lt_death_kind_kw(bool held, uint32_t hid, int kind) { return held && hid && kind == LTD_OWN ? LTD_HELD : kind; }
+// (s309 review 1) the verdict of a HELD watch: it was a live death seen here, so an own kill on the list is killworld's time-up credit
+// of it, however late the first look after it came (pause menu / loading: the pump runs, the look does not): never "our old kill again"
+static inline int lt_held_verdict(int kind) { return kind == LTD_OLD ? LTD_OWN : kind; }
+// (s309 review 2) a drop of a HELD death that our Link picked up before the verdict: if a friend's drop of the same enemy and name is
+// (or comes) on the room's list, it is taken (a TAKE, as our pickup of his copy would be): one for the room, ours. GUESS: names match
+// (each game drops the enemy's own list), LT_OWED_MS covers the verdict + his drops' settle.
+#define LT_KWW 16             // waiting drops of HELD deaths watched for a pickup
+#define LT_OWED_MS 30000      // GUESS
+typedef struct { uint32_t src; uint64_t at; char name[NET_LOOT_NAME_MAX + 1]; } LtOwed;
+static inline int lt_owed_find(const LtOwed *o, int n, uint32_t src, const char *name, uint64_t now) {
+    for (int i = 0; src && name && i < n; i++)
+        if (o[i].src == src && now >= o[i].at && now - o[i].at <= LT_OWED_MS && !strcmp(o[i].name, name)) return i;
+    return -1;
+}
+static inline void lt_owed_add(LtOwed *o, int *n, int max, uint32_t src, const char *name, uint64_t now) {
+    if (!src || !name) return;
+    int k = *n;
+    if (k >= max) {  // (full: the oldest goes)
+        k = 0;
+        for (int i = 1; i < max; i++)
+            if (o[i].at < o[k].at) k = i;
+    } else (*n)++;
+    o[k].src = src, o[k].at = now ? now : 1;
+    snprintf(o[k].name, sizeof o[k].name, "%s", name);
+}
+static inline void lt_owed_del(LtOwed *o, int *n, int i) { o[i] = o[--*n]; }
 // a friend's kill here: our drops of it stay ours (unshared, as before netloot) when the killer's game does not share loot (it said
 // netloot 0, or an older build never said 1). killer_known: the kill's NET_EDMG named him; else (the kill list's) any friend sharing
 static inline bool lt_remote_keeps(bool killer_known, bool killer_shares, bool any_shares) { return killer_known ? !killer_shares : !any_shares; }
@@ -233,11 +286,31 @@ static inline int lt_death_kind(uint32_t hid, uint64_t now, uint64_t remote_at, 
     if (list == 1) return LTD_OLD;
     return LTD_OWN;
 }
+// (s292 udpfollow, live netlootcatch) A friend's kill that reached us only through killsync's catch-up at our (re)join
+// (KSRC_CATCH, no NET_EDMG of it in the last LT_REMOTE_KILL_MS) may have died while we were away: his game had nobody to
+// share with then, so its drops are on nobody's list and never come (UDP lab s292e: a9c0055b, killed while pc hung, came
+// back as "a friend's kill" after pc's restart and pc's own drops of it were removed: nothing for pc). His game's list
+// arrives at our join (lt_join_send), before we see the death; LT_CATCH_WAIT_MS more is given for it anyway.
+// -> LTC_REMOVE (as before: his drops are on the list, ours are duplicates), LTC_WAIT (not judged yet: looked at again),
+//    LTC_KEEP (none of that enemy's drops on the list: ours stay ours, unshared = "everyone gets their own" for that kill)
+#define LT_CATCH_WAIT_MS 3000  // GUESS: after the death watch began
+enum { LTC_REMOVE = 0, LTC_WAIT = 1, LTC_KEEP = 2 };
+static inline int lt_catch_rule(bool on, bool catchup, bool on_list, uint64_t start, uint64_t now) {
+    if (!on || !catchup || on_list) return LTC_REMOVE;
+    return now < start + LT_CATCH_WAIT_MS ? LTC_WAIT : LTC_KEEP;
+}
+// any game's enemy drop of enemy src on the list (taken ones are off it)
+static inline bool lt_has_src(const LtList *L, uint32_t src) {
+    for (int i = 0; src && i < L->n; i++)
+        if (L->e[i].w.src == src && L->e[i].w.kind == NLK_DROP) return true;
+    return false;
+}
 typedef struct {
     float pos[3];
     uint64_t actor, start, until;  // (the dead enemy: its watch follows its body while it is listed)
     uint32_t hid, before[LT_BEFORE], held[LT_HELD];
     uint8_t kind;
+    bool catchup;  // (s292 udpfollow) LTD_REMOTE known only from the killer's kill list at a (re)join, no fresh NET_EDMG of it
     int nbefore, nheld;
 } LtDeath;
 static inline float lt_d2(const float a[3], const float b[3]) {
@@ -292,10 +365,10 @@ static inline int lt_death_match(const LtDeath *d, int nd, const float p[3], uin
     }
     return best;
 }
-// our own death watch of hid still running: when it ends (0 = none)
+// our own death watch of hid still running: when it ends (0 = none). A HELD one (s309 kwloot) counts: it may still be ours.
 static inline uint64_t lt_death_own_until(const LtDeath *d, int nd, uint32_t hid, uint64_t now) {
     for (int i = 0; hid && i < nd; i++)
-        if (d[i].hid == hid && d[i].kind == LTD_OWN && d[i].until > now) return d[i].until;
+        if (d[i].hid == hid && (d[i].kind == LTD_OWN || d[i].kind == LTD_HELD) && d[i].until > now) return d[i].until;
     return 0;
 }
 // a friend's drops of an enemy we also have (or will have) drops of: the lower player id keeps its drops
@@ -367,12 +440,12 @@ static inline bool lt_at_link(const float p[3], const float link[3]) {  // at hi
 }
 
 // ---- pickups ----
-// one of the list's actors here: in Link's hand = picked up here; gone with Link within LT_PICK_R = picked up here; else gone here only
+// one of the list's actors here: in Link's hand = picked up here; gone with Link within LT_PICK_R (not right after a load / warp) = picked up here; else gone here only
 enum { LTP_THERE = 0, LTP_PICKED = 1, LTP_GONE = 2 };
-static inline int lt_pick(bool alive, bool in_hand, float d2_link) {
+static inline int lt_pick(bool alive, bool in_hand, float d2_link, bool jumped) {
     if (in_hand) return LTP_PICKED;
     if (alive) return LTP_THERE;
-    return d2_link < LT_PICK_R * LT_PICK_R ? LTP_PICKED : LTP_GONE;
+    return !jumped && d2_link < LT_PICK_R * LT_PICK_R ? LTP_PICKED : LTP_GONE;
 }
 // a watched map item: in his hand, or gone with Link within LT_MAP_PICK_R (not right after a load / warp) = picked up
 static inline bool lt_map_picked(bool alive, bool in_hand, float d2_link, bool jumped) {
@@ -381,7 +454,8 @@ static inline bool lt_map_picked(bool alive, bool in_hand, float d2_link, bool j
 }
 
 // ---- map items taken this session (HashIds, the game that took each, its name for the flag) ----
-typedef struct { uint32_t hid[LT_MAP_MAX]; uint8_t origin[LT_MAP_MAX]; char name[LT_MAP_MAX][NET_LOOT_NAME_MAX + 1]; int n; } LtMapList;
+// (s293 mpsec5 F2) fst: this entry's revival flag here: 0 not looked at yet, 1 queued from OUR actor's name, 2 refused (another name)
+typedef struct { uint32_t hid[LT_MAP_MAX]; uint8_t origin[LT_MAP_MAX]; char name[LT_MAP_MAX][NET_LOOT_NAME_MAX + 1]; uint8_t fst[LT_MAP_MAX]; int n; } LtMapList;
 static inline int lt_map_find(const LtMapList *m, uint32_t hid) {
     for (int i = 0; hid && i < m->n; i++)
         if (m->hid[i] == hid) return i;
@@ -391,10 +465,24 @@ static inline int lt_map_add(LtMapList *m, uint32_t hid, uint8_t origin, const c
     if (!hid) return -1;
     if (lt_map_find(m, hid) >= 0) return 0;
     if (m->n >= LT_MAP_MAX) return -1;
-    m->hid[m->n] = hid, m->origin[m->n] = origin;
+    m->hid[m->n] = hid, m->origin[m->n] = origin, m->fst[m->n] = 0;
     snprintf(m->name[m->n], sizeof m->name[m->n], "%s", name ? name : "");
     m->n++;
     return 1;
+}
+
+// (s293 mpsec5 F2) a friend's map entry (M slot mi) and OUR loaded actor of the same HashId, named <ours> by our game: -> 1 =
+// queue its revival flag with OUR name + the HashId (the flag name is "<Map>_<our name>_<hid>": never a name from the wire,
+// so a CRC32-matched wire name cannot pick another flag), 0 = done already, -1 = refused (the wire name is not our actor's:
+// neither the flag nor the take-out, for good: -2 the first time, -1 after). Once per entry
+#define LT_MAP_FLAGS_OURS 1  // (the host tests: this tree has lt_map_flag_check)
+static inline int lt_map_flag_check(LtMapList *m, int mi, const char *ours) {
+    if (mi < 0 || mi >= m->n) return 0;
+    if (m->fst[mi] == 2) return -1;
+    if (m->fst[mi] == 1) return 0;
+    bool same = ours && ours[0] && strcmp(m->name[mi], ours) == 0;
+    m->fst[mi] = same ? 1 : 2;
+    return same ? 1 : -2;
 }
 
 // ---- where our game breaks something for a friend (objs' break_here): what drops there is a duplicate (PR drop_hush) ----
@@ -443,11 +531,34 @@ static inline void lt_rot_pack(const float m[12], int16_t q[9]) {
             q[3 * r + c] = (int16_t)lrintf(v * 32767.0f);
         }
 }
+// (s293 mpsec5 LOW) the wire's 9 int16 are a rotation only when they are one: rows 0 / 1 of length 0.9..1.1 and nearly at a
+// right angle are made orthonormal (Gram-Schmidt) and row 2 = row 0 x row 1 (a proper rotation's rows); anything else (a
+// skew, a zero / scaled / mirrored matrix that the game's physics would take) = no rotation (identity), as an all-zero one
+static inline bool lt_rot_fix(const int16_t q[9], float o[9]) {
+    float r0[3], r1[3];
+    for (int c = 0; c < 3; c++) r0[c] = q[c] / 32767.0f, r1[c] = q[3 + c] / 32767.0f;
+    float l0 = sqrtf(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+    if (!(l0 > 0.9f && l0 < 1.1f)) return false;
+    for (int c = 0; c < 3; c++) r0[c] /= l0;
+    float d = r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
+    if (!(fabsf(d) < 0.1f)) return false;
+    for (int c = 0; c < 3; c++) r1[c] -= d * r0[c];
+    float l1 = sqrtf(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]);
+    if (!(l1 > 0.9f && l1 < 1.1f)) return false;
+    for (int c = 0; c < 3; c++) r1[c] /= l1;
+    float r2[3] = {r0[1] * r1[2] - r0[2] * r1[1], r0[2] * r1[0] - r0[0] * r1[2], r0[0] * r1[1] - r0[1] * r1[0]};
+    float w2 = (q[6] * r2[0] + q[7] * r2[1] + q[8] * r2[2]) / 32767.0f;  // (the sent row 2 must be this one, not its mirror)
+    if (!(w2 > 0.9f)) return false;
+    memcpy(o, r0, 12), memcpy(o + 3, r1, 12), memcpy(o + 6, r2, 12);
+    return true;
+}
 static inline void lt_place_mtx(const NetLootAdd *a, float m[12]) {
     bool rot = false;
     for (int j = 0; j < 9; j++) rot = rot || a->rot[j] != 0;
+    float R9[9];
+    if (rot && !lt_rot_fix(a->rot, R9)) rot = false;
     for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) m[4 * r + c] = rot ? a->rot[3 * r + c] / 32767.0f : (r == c ? 1.0f : 0.0f);
+        for (int c = 0; c < 3; c++) m[4 * r + c] = rot ? R9[3 * r + c] : (r == c ? 1.0f : 0.0f);
         m[4 * r + 3] = a->pos[r] + (r == 1 ? (rot ? 0.02f : 0.2f) : 0.0f);
     }
 }
@@ -488,6 +599,25 @@ static inline uint64_t lt_gdt_find(LtRead rd, uint64_t buf, uint32_t h) {
     return f + 0x10;
 }
 
+// ---- (s306 loot, s305 mpbugs305 diff 2) the state-0 delete cap, used only under netlootst0 1: BotW makes a deleted map
+// actor anew at its placement (s302 logs), so each HashId gets at most LT_ST0_MAX direct deletes, then the old refuse / 30 s
+// give-up path. A ring of HashIds (the oldest one forgotten = it may be deleted again); cleared on net on (net_loot_reset).
+#define LT_ST0_MAX 2
+#define LT_ST0Q 32
+typedef struct {
+    struct { uint32_t hid; uint8_t n; } e[LT_ST0Q];
+    int n;  // (a ring: lt_ring_next)
+} LtSt0Q;
+static inline bool lt_st0_may(LtSt0Q *q, uint32_t hid) {  // one more state-0 delete of this HashId? (counts it when yes)
+    if (!hid) return false;
+    for (int i = 0; i < LT_ST0Q; i++)
+        if (q->e[i].hid == hid) return q->e[i].n < LT_ST0_MAX ? (q->e[i].n++, true) : false;
+    int k = q->n % LT_ST0Q;
+    q->n = lt_ring_next(q->n, LT_ST0Q);
+    q->e[k].hid = hid, q->e[k].n = 1;
+    return true;
+}
+
 #ifdef NET_LOOT_GLUE
 // ===================== GLUE (sora_net.h: NET, PEER_LIVE, net_dests, net_send_all, g_net_loop, LOG; NETK / ks_find from
 // sora_net_kills.h; the room's sora_melty_connected / sora_melty_story_leader; the exe's sw_api + linkpos_enemies) =====================
@@ -495,6 +625,11 @@ static inline uint64_t lt_gdt_find(LtRead rd, uint64_t buf, uint32_t h) {
 
 static bool g_net_loot = true;  // live "set netloot 0|1". (s290: passed the two-copy lab, sb/s290/LAB_RESULTS.md; the user: "Flip the passes ON" -> default ON). The live "on" step's work (lt_bind, its line, the join send) is done by net_loot_tick's first tick in a net session (NETL.said) and its joined[] edges
 static bool g_net_loot_log;  // live "set netlootlog"
+static bool g_net_loot_catch = true;  // (s292 udpfollow) live "set netlootcatch 0|1" (default 1 since s294 u2lab PASS; 0 = old): lt_catch_rule
+static bool g_net_loot_st0;  // (s303, neon P1 Step B) live "set netlootst0 0|1", default 0: delete state-0 map items directly without waking
+                             // (s306 loot: at most LT_ST0_MAX deletes per HashId, then the old refuse / give-up path)
+static bool g_net_loot_load = true;  // (s306 loot, s305 mpbugs305 diff 1; default ON s307: lab A6.1 PASS) live "set netlootload 0|1", was default 0: a load / Continue also forgets
+                              // the wake guard's give-ups and the "taken out lately" ring, so a map item the load brings back awake is taken out again
 
 #define LT_ACTORS 8192   // PR: MAX_ACTORS
 #define LT_ITEMS 384     // loot actors kept per look (dynamic within LT_SEEN_R; map ones near Link or taken by a friend)
@@ -507,9 +642,12 @@ static bool g_net_loot_log;  // live "set netlootlog"
 #define LT_FLAGQ 32      // map flags waiting for a driven frame
 #define LT_KILLQ 64      // actors to delete on the next driven frame (a receive never calls the game)
 #define LT_OUTS 32       // map items taken out lately (not asked again every look)
+#define LT_STUCK 32      // (s301) map items the wake guard keeps refusing: retried LT_STUCK_MS, then left here
+#define LT_STUCK_MS 30000
 
-static const char *const LTD_TXT[3] = {"our kill: its drops are the room's", "a friend's kill: our drops of it are removed",
-                                       "our old kill again (a reload): our drops of it are removed"};
+static const char *const LTD_TXT[4] = {"our kill: its drops are the room's", "a friend's kill: our drops of it are removed",
+                                       "our old kill again (a reload): our drops of it are removed",
+                                       "held by killworld (a world kill on a friend's enemy): its drops wait for the verdict"};  // (s309 kwloot)
 static const char *const LT_KIND_TXT[4] = {"?", "enemy drop", "fell", "thrown"};
 
 typedef struct { uint64_t actor; uint32_t id, hid; float pos[3]; bool held; char name[NET_LOOT_NAME_MAX + 1]; float m[12]; } LtItem;
@@ -559,6 +697,9 @@ static struct {
     struct { uint32_t hid; uint64_t at; } own_src[LT_OWNSRC];
     bool share[NET_MAX_PEERS], state_due;  // (slot k's game said netloot 1 (NLO_STATE); state_due: ours goes out next tick)
     uint64_t share_j[NET_MAX_PEERS];       // (the slot's joined_ms + 1 when it said so: someone new in the slot = not known)
+    uint64_t addw_at[NET_MAX_PEERS];       // (s292 mpsec: each game's new-item minute: its start, the count, said once)
+    uint16_t addw_n[NET_MAX_PEERS];
+    bool addw_said[NET_MAX_PEERS];
     struct { uint32_t hid; char name[NET_LOOT_NAME_MAX + 1]; } flagq[LT_FLAGQ];
     int nflagq;
     struct { uint64_t actor, unit; uint32_t id; } killq[LT_KILLQ];
@@ -572,7 +713,7 @@ static struct {
     uint64_t carried[5], carried_prev[5];
     uint32_t ctr;
     uint16_t seq;
-    bool base, have_link, said_player;
+    bool base, have_link, said_player, saw_loading;
     int said_hid;
     float link_was[3];
     uint64_t next_scan, next_moon, menu_at, joined[NET_MAX_PEERS];
@@ -587,10 +728,23 @@ static struct {
     int nmapq;
     uint32_t cost_last, cost_max, cost_n;
     uint64_t cost_sum;
-    struct { uint32_t scans, deaths[3], ours, dups, left, hushed, fell, thrown, add_tx, add_rx, add_dup, add_tomb, full, take_tx, take_rx,
+    struct { uint32_t scans, deaths[3], ours, dups, left, hushed, fell, thrown, add_tx, add_rx, add_dup, add_tomb, add_rate, full, take_tx, take_rx,
              take_hit, map_tx, map_rx, map_out, flags_ok, flags_had, flags_none, flags_fail, flagq_full, made, make_fail, lost_made, picked,
              gone_here, ties_lost, ties_wait, rx_bad, rx_off, pkt_tx, unsent, expired, moon_clr, not_frame, paused, killq_full,
-             no_player, hid_alt, flying, broke, broke_items, kept, state_rx, follow, follow_items; } st;
+             no_player, hid_alt, flying, broke, broke_items, kept, state_rx, follow, follow_items, catch_kept, catch_wait, wake_refused,
+             flag_name_bad, take_far, add_org, st0_del, kw_held, kw_wait, kw_picked, kw_owed; } st;  // (s293 mpsec5 F2: a friend's map entry whose name is not our actor's of that HashId: refused)
+             // (s309 kwloot: deaths held by killworld, drop looks that waited, waiting drops picked up here, friends' drops taken for them)
+             // (s293 mpsec6 N4, UDP room: TAKEs of an item lying here from a friend not near it; ADDs naming another player as origin)
+    bool said_wake;  // (s293 lootcrash: the first wake guard refusal said once, the rest under netlootlog)
+    // (s301 lab300 round 3: 9 of 11 taken items stayed "still being made (state 0)" here for minutes: each HashId the wake guard
+    // refuses gets LT_STUCK_MS of retries, then it is left in our world (said once, counted); forgotten on net on / Blood Moon)
+    struct { uint32_t hid; uint64_t first, last; bool quit; } stuck[LT_STUCK];
+    uint32_t nstuck, wake_gaveup;
+    LtSt0Q st0q;  // (s306 loot: netlootst0's per-HashId delete cap)
+    struct { uint32_t hid, id; float pos[3]; char name[NET_LOOT_NAME_MAX + 1]; } kww[LT_KWW];  // (s309 kwloot: drops waiting for a verdict)
+    int nkww, nowed;
+    LtOwed owed[LT_KWW];  // (s309 kwloot: waiting drops picked up here: a friend's matching drop is taken for each)
+    uint32_t st0_capped, load_clr;  // (s306 loot: st0 deletes the cap refused; loads that cleared stuck / outs under netlootload)
 } NETL;
 
 static bool lt_rd(uint64_t a, void *out, size_t n) { return a && NETL.api && NETL.api->read(a, out, n); }
@@ -686,6 +840,15 @@ static bool lt_in_hand(uint64_t a) {
         if (NETL.carried[k] == a || NETL.carried_prev[k] == a) return true;
     return false;
 }
+// (s295, u2lab lootcrash finding) a HashId one of our hands carries now: an EQUIPPED item can keep its map HashId (both lab saves:
+// Weapon_Shield_004 hid 5fd1c986). After a near goto its actor was made anew, so the old one "vanished" within 4 m = taken as a
+// map pickup (pc_u1 28211), and copy2's wake guard then refused to take out ITS equipped shield every 5 s for minutes. Neither a
+// pickup to send nor a friend's take to do. (lt_hid is defined above.)
+static bool lt_hid_in_hand(uint32_t hid) {
+    for (int k = 0; hid && k < 5; k++)
+        if (NETL.carried[k] && lt_hid(NETL.carried[k]) == hid) return true;
+    return false;
+}
 
 // ---- guest calls (only from lt_scan / lt_idle: a driven frame inside the mod frame, api->in_frame, c = NULL) ----
 // x0..x5 always loaded (the PR's call() zeroes the ones it does not use: the others would keep the caller's values)
@@ -771,15 +934,20 @@ static void lt_place(uint64_t actor, const NetLootAdd *w) {  // (PR FN_SET_MTX(a
 }
 // a map item taken out of the world here, as the game takes out a picked / broken object (PR take_out): woken first when asleep,
 // its map object marked gone (x1 16 bytes it fills, x2 the place), then take_out
-static bool lt_take_out(uint64_t a, const float at[3]) {
-    if (lt_b(a + 0x64, 1) != 1) lt_call2(NETL.s_wake, a, 0, NULL);
+// (s293 lootcrash) only an actor sora_wake_guard.h lets us wake (asleep with its AI built) or one awake already: one still being
+// made (state 0: BotW's wake crashed in its empty root AI, lab s292mfx) is left for a later look (lt_out_lately: 5 s), nothing called.
+// -> 1 taken out, 0 the exe refused a call, -1 not now (the guard: *why = SWGR_*)
+static int lt_take_out(uint64_t a, const float at[3], int *why) {
+    int w = swg_check(lt_rd, a, why);
+    if (w == SWG_REFUSE) return -1;
+    if (w == SWG_WAKE) lt_call2(NETL.s_wake, a, 0, NULL);
     if (NETL.s_gone) {
         uint8_t buf[28] = {0};
         memcpy(buf + 16, at, 12);
         SwArgs g = {.x = {a, 0, 16}, .nx = 6, .x_scratch = 6, .scratch = 32, .init_len = 28, .init = buf};
         lt_call(NETL.s_gone, &g, NULL);
     }
-    return lt_call2(NETL.s_out, a, 0, NULL);
+    return lt_call2(NETL.s_out, a, 0, NULL) ? 1 : 0;
 }
 // its revival flag the game's own way (PR set_bool_flag = EventFlagONAction's path: the flag's handle (the bool buffer, the hash)
 // with the manager's +0xc28 in its top byte, then the manager's setBool(mgr, 1, handle); a value written in memory alone is seen by
@@ -810,7 +978,7 @@ static int lt_flag_set(const char *name, uint32_t hid, char *which, size_t cap) 
 
 // ---- the wire out (the room's reliable events; Melty only) ----
 static bool lt_anyone(void) {
-    if (g_net_loop || !NET.on || !NET.melty || !sora_melty_connected()) return false;
+    if (g_net_loop || !NET.on || !net_room_up()) return false;  // (s292: a Melty room, or a UDP room: sora_net_udp.h)
     for (int k = 0; k < NET_MAX_PEERS; k++)
         if (NET.slot[k].used && NET.slot[k].p.st == PEER_LIVE) return true;
     return false;
@@ -881,21 +1049,22 @@ static void lt_forget(const char *why) {
     memset(&NETL.L, 0, sizeof NETL.L), memset(&NETL.M, 0, sizeof NETL.M), memset(&NETL.ring, 0, sizeof NETL.ring);
     memset(NETL.death, 0, sizeof NETL.death), memset(NETL.seen, 0, sizeof NETL.seen), memset(NETL.mapw, 0, sizeof NETL.mapw);
     memset(NETL.hush, 0, sizeof NETL.hush), memset(NETL.peek, 0, sizeof NETL.peek), memset(NETL.own_src, 0, sizeof NETL.own_src);
+    NETL.nkww = NETL.nowed = 0;  // (s309 kwloot)
     memset(NETL.gone, 0, sizeof NETL.gone), memset(NETL.broke, 0, sizeof NETL.broke);
     NETL.nen = NETL.nflagq = NETL.nitem = NETL.nprev = NETL.nkillq = NETL.nouts = NETL.ngone = 0;
     NETL.naddq = NETL.ntakeq = NETL.nmapq = 0;
-    NETL.base = NETL.have_link = NETL.en_base = false;
+    NETL.base = NETL.have_link = NETL.en_base = NETL.saw_loading = false;
     memset(NETL.carried, 0, sizeof NETL.carried), memset(NETL.carried_prev, 0, sizeof NETL.carried_prev);
 }
 
-// sora_net.h, a NET_EDMG packet before net_edmg_recv (reads only): a friend's kills (flag KILL, or life after 0), by HashId
+// sora_net.h, a NET_EDMG packet before net_edmg_recv (reads only): a friend's kills (flag KILL), by HashId
 static void net_loot_edmg_peek(const uint8_t *buf, int n, uint64_t now) {
     if (!g_net_loot) return;
     NetEdEnt e[NET_EDMG_MAX];
     uint8_t pl = 0;
     int c = net_unpack_edmg(buf, n, &pl, NULL, e);
     for (int i = 0; i < c; i++) {
-        if (!e[i].hid || (!(e[i].flags & NEDF_KILL) && !(e[i].after == 0 && e[i].dealt))) continue;
+        if (!e[i].hid || !(e[i].flags & NEDF_KILL)) continue;
         int k = 0;
         for (int j = 0; j < LT_PEEK; j++) {
             if (NETL.peek[j].hid == e[i].hid) { k = j; break; }
@@ -940,20 +1109,72 @@ static void lt_retract_src(uint32_t src, uint8_t them, uint64_t now) {
         lt_take(&NETL.L, gid, NULL);
         i--, n++;
     }
-    for (int d = 0; d < LT_DEATHS; d++)
-        if (NETL.death[d].hid == src && NETL.death[d].until > now) NETL.death[d].kind = LTD_REMOTE;
+    for (int d = 0; d < LT_DEATHS; d++) {
+        LtDeath *w = &NETL.death[d];
+        if (w->hid != src || !w->until || (w->until <= now && w->kind != LTD_HELD)) continue;
+        if (w->kind == LTD_HELD) {  // (s309 review 3: a held death's verdict comes from the tie rule: said and counted as lt_held_settle's)
+            NETL.st.deaths[LTD_REMOTE]++;
+            if (w->until < now + 1000) w->until = now + 1000;  // (its waiting drops are judged (removed) in the next look)
+            if (g_net_loot_log) LOG("[loot] killworld verdict on hid=%08x after %llu ms: %s (tie rule: player %u, a lower id, has drops of it)\n", src,
+                                    (unsigned long long)(now >= w->start ? now - w->start : 0), LTD_TXT[LTD_REMOTE], (unsigned)them);
+            EV_LOG("died", "hid=%08x by=peer held_ms=%llu tie=1", src, (unsigned long long)(now >= w->start ? now - w->start : 0));
+        }
+        w->kind = LTD_REMOTE;
+    }
     for (int j = 0; j < LT_OWNSRC; j++)
         if (NETL.own_src[j].hid == src) NETL.own_src[j].hid = 0;
     NETL.st.ties_lost++;
     LOG("[loot] tie: player %u (lower id) has drops of enemy hid=%08x too: our %d taken back, his are the room's\n", (unsigned)them, src, n);
 }
+// (s309 review 2) each friend's drop on the list that a waiting drop picked up here stands for (same enemy, same name) is taken: our
+// pickup counts as the pickup of his (a TAKE: gone in his game and every copy; our copy of it, if made, goes on the next look)
+static void lt_owed_apply(uint64_t now) {
+    for (int i = 0; NETL.nowed && i < NETL.L.n; i++) {
+        LtEnt *e = &NETL.L.e[i];
+        if (lt_gid_origin(e->w.gid) == NET.me || e->w.kind != NLK_DROP) continue;
+        int o = lt_owed_find(NETL.owed, NETL.nowed, e->w.src, e->w.name, now);
+        if (o < 0) continue;
+        uint32_t gid = e->w.gid;
+        if (g_net_loot_log) LOG("[loot] %s (gid %08x) of enemy hid=%08x: our copy of it was picked up here while its death waited for killworld: taken for the room\n",
+                                e->w.name, gid, e->w.src);
+        { char evb[48]; EV_LOG("loot.pick", "kind=held name=%s gid=%08x by=self", ev_tok(e->w.name, evb, sizeof evb), gid); }
+        lt_owed_del(NETL.owed, &NETL.nowed, o);
+        lt_drop_actor(e);
+        lt_q_take(gid);
+        lt_take(&NETL.L, gid, NULL);
+        NETL.st.kw_owed++, NETL.st.picked++;
+        i--;
+    }
+    for (int o = 0; o < NETL.nowed; o++)
+        if (now < NETL.owed[o].at || now - NETL.owed[o].at > LT_OWED_MS) lt_owed_del(NETL.owed, &NETL.nowed, o--);
+}
 
 static const char *lt_who(int k) { return k >= 0 && k < NET_MAX_PEERS && NET.slot[k].p.name[0] ? NET.slot[k].p.name : "a friend"; }
+
+// (s293 mpsec6, review 2 N4, the user's "Tighten"; UDP room only, Melty rooms as before) A friend's TAKE removes an item that
+// lies in OUR world (our drop, or our copy of his: an actor here) only when his Link was near it: within LT_TAKE_R of where it
+// lies here, at one of his last SNAPs (NET_RING of them, ~0.4 s). His own pickup is judged in HIS world (LT_PICK_R 4 m of his
+// copy); his copy settles on its own (up to ~LT_HUSH_R 5 m from ours) and he walks on while the TAKE travels (a reliable
+// event: resent every 200 ms; ~1-2 s at a run's ~7 m/s). GUESS: 4 + 5 + 14 = 23 -> 25 m. Refused: counted (take_far), the item
+// stays here (at worst both games have it).
+#define LT_TAKE_R 25.0f
+static float lt_slot_near(int k, const float p[3]) {
+    if (k < 0 || k >= NET_MAX_PEERS || !NET.slot[k].used || NET.slot[k].hidden) return INFINITY;  // (another map: his feet are not ours)
+    const NetPeer *q = &NET.slot[k].p;
+    float best = INFINITY;
+    for (int i = 0; i < q->n && i < NET_RING; i++) {
+        float x = q->ring[i].feet[0] - p[0], y = q->ring[i].feet[1] - p[1], z = q->ring[i].feet[2] - p[2], d = sqrtf(x * x + y * y + z * z);
+        if (d < best) best = d;
+    }
+    return best;
+}
+static bool lt_player_here(uint8_t o);
+static int nudp_lead_slot(void);
 
 // slot k's NET_LOOT (its header checked by net_unpack_ex). Lists only: the game is never called from here. (Melty's events come
 // reliable, in order and once: no seq de-dupe.)
 static void net_loot_recv(int k, const uint8_t *buf, int n, uint64_t now) {
-    if (!g_net_loot || !NET.melty) { NETL.st.rx_off++; return; }  // (key 0: dropped and counted = today; UDP: Melty only)
+    if (!g_net_loot || !net_room_path()) { NETL.st.rx_off++; return; }  // (key 0: dropped and counted = today; s292: a Melty or UDP room only)
     static NetLootMsg m;  // (~3 KB: off the stack; the receive is one thread)
     uint8_t pl = 0;
     uint16_t sq = 0;
@@ -964,7 +1185,16 @@ static void net_loot_recv(int k, const uint8_t *buf, int n, uint64_t now) {
         bool was = lt_shares(k);
         if (k >= 0 && k < NET_MAX_PEERS) NETL.share[k] = m.on, NETL.share_j[k] = NET.slot[k].joined_ms + 1;
         if (m.on && m.ask) NETL.state_due = true;  // (he asks: ours goes back once, without ask)
-        if (m.on != was) LOG("[loot] %s's game %s\n", who, m.on ? "shares loot (netloot 1)" : "does not share loot (netloot 0): his kills leave our drops ours");
+        static uint64_t said_at;  // (s293 mpsec5 LOW: a friend flipping it every packet = at most one line a second)
+        static uint32_t quiet;
+        if (m.on != was) {
+            if (!said_at || now >= said_at + 1000 || now < said_at) {
+                LOG("[loot] %s's game %s%s\n", who, m.on ? "shares loot (netloot 1)" : "does not share loot (netloot 0): his kills leave our drops ours",
+                    quiet ? " (and earlier changes not logged: one line a second)" : "");
+                said_at = now ? now : 1, quiet = 0;
+            } else
+                quiet++;
+        }
         return;
     }
     if (m.op == NLO_ADD) {
@@ -975,21 +1205,38 @@ static void net_loot_recv(int k, const uint8_t *buf, int n, uint64_t now) {
                 continue;
             }
             uint8_t org = lt_gid_origin(a->gid);
-            uint64_t wait = 0;
-            if (org != NET.me && a->src && a->kind == NLK_DROP) {
-                uint64_t own_until = lt_death_own_until(NETL.death, LT_DEATHS, a->src, now);
-                int t = lt_tie(NET.me, org, lt_own_src_recent(a->src, now) || own_until);
-                if (t == LTT_RETRACT_OURS) lt_retract_src(a->src, org, now);
-                else if (t == LTT_DELAY_THEIRS) {  // (he takes his back when ours reach him; made here later if he does not)
-                    wait = own_until > now + LT_TIE_WAIT_MS ? own_until : now + LT_TIE_WAIT_MS;
-                    NETL.st.ties_wait++;
-                    if (g_net_loot_log) LOG("[loot] tie: %s's %s (enemy hid=%08x) waits: we have drops of it too and the lower id\n", who, a->name, a->src);
+            // (s293 mpsec6 N4) the origin byte of his gid is HIS player id (fixed in the UDP room: sora_net_udp.h rule 4); only the
+            // room's leader re-sends other players' items, of players no longer here (lt_join_sends' orphans), never ours. Before:
+            // any origin was taken: a forged lower one won the tie and took our real drops back (review 2: ties_lost 1)
+            if (!NET.melty && k >= 0 && k < NET_MAX_PEERS && org != NET.slot[k].p.player &&
+                !(nudp_lead_slot() == k && org != NET.me && !lt_player_here(org))) {
+                if (!NETL.st.add_org++ || g_net_loot_log) LOG("[loot] %s's %s names player %u as its origin (he is %u): not taken (counted)\n", who, a->name, org, NET.slot[k].p.player);
+                continue;
+            }
+            if (k >= 0 && k < NET_MAX_PEERS) {  // (s292 mpsec: at most LT_ADD_PER_MIN new items a minute from one game: a join's list fits)
+                if (now >= NETL.addw_at[k] + 60000 || now < NETL.addw_at[k]) NETL.addw_at[k] = now, NETL.addw_n[k] = 0, NETL.addw_said[k] = false;
+                if (NETL.addw_n[k] >= LT_ADD_PER_MIN) {
+                    NETL.st.add_rate++;
+                    if (!NETL.addw_said[k]) NETL.addw_said[k] = true, LOG("[loot] %s sends more than %d new items a minute: the rest of this minute's are not made here\n", who, LT_ADD_PER_MIN);
+                    continue;
                 }
             }
             int at = -1, r = lt_add(&NETL.L, a, now, &at);
+            if (r == LTR_NEW && k >= 0 && k < NET_MAX_PEERS) NETL.addw_n[k]++;
             if (r == LTR_NEW) {
+                uint64_t wait = 0;
+                if (org != NET.me && a->src && a->kind == NLK_DROP) {
+                    uint64_t own_until = lt_death_own_until(NETL.death, LT_DEATHS, a->src, now);
+                    int t = lt_tie(NET.me, org, lt_own_src_recent(a->src, now) || own_until);
+                    if (t == LTT_RETRACT_OURS) lt_retract_src(a->src, org, now);
+                    else if (t == LTT_DELAY_THEIRS) {  // (he takes his back when ours reach him; made here later if he does not)
+                        wait = own_until > now + LT_TIE_WAIT_MS ? own_until : now + LT_TIE_WAIT_MS;
+                        NETL.st.ties_wait++;
+                        if (g_net_loot_log) LOG("[loot] tie: %s's %s (enemy hid=%08x) waits: we have drops of it too and the lower id\n", who, a->name, a->src);
+                    }
+                }
                 NETL.st.add_rx++;
-                NETL.L.e[at].retry_at = wait;  // (state WAIT: made here when near; ours from an earlier session sent back = a copy too)
+                if (wait) NETL.L.e[at].retry_at = wait;  // (only set on LTT_DELAY_THEIRS, where lt_retract_src did not shift L.e[])
                 if (g_net_loot_log) LOG("[loot] + %s's %s (gid %08x, %s, hid=%08x) at %.1f %.1f %.1f: on the list, made here when near\n", who, a->name, a->gid,
                                         LT_KIND_TXT[a->kind & 3], a->src, a->pos[0], a->pos[1], a->pos[2]);
             } else if (r == LTR_FULL) {
@@ -999,10 +1246,19 @@ static void net_loot_recv(int k, const uint8_t *buf, int n, uint64_t now) {
             else
                 NETL.st.add_dup++;
         }
+        if (NETL.nowed) lt_owed_apply(now);  // (s309 review 2: a friend's drop our pickup of a waiting one stands for)
     } else if (m.op == NLO_TAKE) {
         for (int i = 0; i < m.n; i++) {
             LtEnt e;
             NETL.st.take_rx++;
+            int at = lt_find(&NETL.L, m.gid[i]);
+            if (at < 0 && lt_gid_origin(m.gid[i]) == NET.me) continue;  // (neon #14p3: never pre-tomb our own future/absent gid)
+            if (!NET.melty && at >= 0 && NETL.L.e[at].actor && NETL.L.e[at].state == LTE_HERE && !(lt_slot_near(k, NETL.L.e[at].here) <= LT_TAKE_R)) {
+                NETL.st.take_far++;  // (s293 mpsec6 N4: he was not near it: it stays here)
+                if (NETL.st.take_far == 1 || g_net_loot_log)
+                    LOG("[loot] %s says he picked up %s (gid %08x), but his Link was not within %.0f m of it here: it stays (%u so far)\n", who, NETL.L.e[at].w.name, m.gid[i], (double)LT_TAKE_R, NETL.st.take_far);
+                continue;
+            }
             if (!lt_take(&NETL.L, m.gid[i], &e)) continue;
             NETL.st.take_hit++;
             bool had = e.actor && e.state == LTE_HERE;
@@ -1016,13 +1272,10 @@ static void net_loot_recv(int k, const uint8_t *buf, int n, uint64_t now) {
                 if (!NETL.st.rx_bad++ || g_net_loot_log) LOG("[loot] %s's map item %s hid=%08x is not loot: no flag set here (counted as bad)\n", who, m.map[i].name, m.map[i].hid);
                 continue;
             }
-            if (lt_map_add(&NETL.M, m.map[i].hid, pl, m.map[i].name) != 1) continue;
-            if (NETL.nflagq < LT_FLAGQ) {
-                NETL.flagq[NETL.nflagq].hid = m.map[i].hid;
-                snprintf(NETL.flagq[NETL.nflagq].name, sizeof NETL.flagq[NETL.nflagq].name, "%s", m.map[i].name);
-                NETL.nflagq++;
-            } else
-                NETL.st.flagq_full++;
+            // (s293 mpsec6 N8: the slot's player id as the origin, not the header byte; Melty rooms as before)
+            if (lt_map_add(&NETL.M, m.map[i].hid, NET.melty || k < 0 || k >= NET_MAX_PEERS ? pl : NET.slot[k].p.player, m.map[i].name) != 1) continue;
+            // (s293 mpsec5 F2) no flag from here: the wire name only says which item; its flag waits until OUR actor of that
+            // HashId is loaded (lt_look's take-out loop) and is then named by our game (lt_map_flag_check)
             if (g_net_loot_log) LOG("[loot] map item %s hid=%08x picked up by %s: taken out here as it is / as it loads\n", m.map[i].name, m.map[i].hid, who);
         }
     }
@@ -1037,7 +1290,7 @@ static bool lt_player_here(uint8_t o) {
 }
 static void lt_join_send(void) {
     lt_send_state(true, true);  // (ours first, asking theirs back: a kill takes the drops away only where the killer's game shares)
-    bool leader = sora_melty_story_leader() == 1;
+    bool leader = nroom_story_leader() == 1;  // (s292: Melty's leader, or the UDP room's leader: s293 mpsec6, the member with the lowest static key)
     int na = 0, nm = 0;
     for (int i = 0; i < NETL.L.n; i++) {
         uint8_t o = lt_gid_origin(NETL.L.e[i].w.gid);
@@ -1109,6 +1362,37 @@ static bool lt_enemy_holds(uint32_t id) {  // (an enemy's weapon / shield this l
         if (NETL.en[i].held_id[0] == id || NETL.en[i].held_id[1] == id) return true;
     return false;
 }
+// (s301) the wake guard's refusals per HashId: -> true = given up on (leave it in our world, never asked again)
+static int lt_stuck_find(uint32_t hid) {
+    for (int i = 0; hid && i < LT_STUCK; i++)
+        if (NETL.stuck[i].hid == hid) return i;
+    return -1;
+}
+static bool lt_stuck_quit(uint32_t hid) {
+    int k = lt_stuck_find(hid);
+    return k >= 0 && NETL.stuck[k].quit;
+}
+static void lt_stuck_clear(uint32_t hid) {  // (taken out after all)
+    int k = lt_stuck_find(hid);
+    if (k >= 0) memset(&NETL.stuck[k], 0, sizeof NETL.stuck[k]);
+}
+static bool lt_stuck_refused(const char *name, uint32_t hid, uint64_t now) {  // (one more refusal: true when it just gave up)
+    int k = lt_stuck_find(hid);
+    if (k < 0) {
+        k = (int)(NETL.nstuck % LT_STUCK), NETL.nstuck = lt_ring_next(NETL.nstuck, LT_STUCK);
+        NETL.stuck[k].hid = hid, NETL.stuck[k].first = NETL.stuck[k].last = now, NETL.stuck[k].quit = false;
+        return false;
+    }
+    if (NETL.stuck[k].quit) return false;
+    if (now - NETL.stuck[k].last > LT_STUCK_MS) NETL.stuck[k].first = now;  // (not seen for a while: a new try, a new clock)
+    NETL.stuck[k].last = now;
+    if (now - NETL.stuck[k].first < LT_STUCK_MS) return false;
+    NETL.stuck[k].quit = true, NETL.wake_gaveup++;
+    LOG("[loot] map item %s hid=%08x: a friend took it, but it stayed \"still being made\" here for %d s: left in our world (s301 give-up)\n",
+        name, hid, LT_STUCK_MS / 1000);
+    { char evb[48]; EV_LOG("loot.giveup", "name=%s hid=%08x sec=%d", ev_tok(name, evb, sizeof evb), hid, LT_STUCK_MS / 1000); }
+    return true;
+}
 static bool lt_out_lately(uint32_t id, uint64_t now) {  // (a map item we took out lately: not asked again every look)
     for (int i = 0; i < LT_OUTS; i++)
         if (NETL.outs[i].id == id && now - NETL.outs[i].at < 5000) return true;
@@ -1138,10 +1422,92 @@ static void lt_mine(const LtItem *it, uint8_t kind, uint32_t src, uint64_t now) 
     else NETL.st.fell++;
     if (g_net_loot_log) LOG("[loot] ours: %s (gid %08x, %s, hid=%08x) at %.1f %.1f %.1f: on the list, sent\n", w.name, w.gid,
                             kind == NLK_DROP ? "our kill's drop" : kind == NLK_THROWN ? "his weapon, out of his hands" : "fell near Link", src, w.pos[0], w.pos[1], w.pos[2]);
+    { char evb[48]; EV_LOG("loot.mine", "name=%s gid=%08x kind=%s src=%08x pos=%.1f,%.1f,%.1f",
+                           ev_tok(w.name, evb, sizeof evb), w.gid, kind == NLK_DROP ? "drop" : kind == NLK_THROWN ? "thrown" : "fell", src, w.pos[0], w.pos[1], w.pos[2]); }
+}
+
+// (s309 kwloot) each look: a HELD death watch whose kill killworld no longer holds gets its verdict now, judged as a fresh death would
+// be (his kill packet came: on the kill list as his + the peek = a friend's kill; no packet in killworldms: credited ours = our kill).
+// Its drops waited unjudged (lt_dynamic) and are judged in this same look. Still held: the watch cannot run out meanwhile.
+// (s309 review) a HELD watch is never skipped for its time (looks stop in the pause menu / a load, the pump does not): judged at the
+// first look after, and kept running a second for its drops. A waiting drop gone with our Link near it was picked up here: a friend's
+// matching drop is taken for it (lt_owed_apply). A REMOTE verdict releases his drops the tie rule held back for this watch.
+static void lt_held_settle(uint64_t now) {
+    bool jumped = !NETL.base;  // (lt_scan: a load / warp this look: what is gone was not picked up)
+    for (int i = 0; i < NETL.nkww; i++) {
+        int f = -1;
+        for (int j = 0; j < NETL.nitem && f < 0; j++)
+            if (NETL.item[j].id == NETL.kww[i].id) f = j;
+        bool hand = f >= 0 && lt_in_hand(NETL.item[f].actor);
+        if (f >= 0 && !hand) { memcpy(NETL.kww[i].pos, NETL.item[f].pos, sizeof NETL.kww[i].pos); continue; }
+        if (lt_pick(f >= 0, hand, lt_d2(NETL.kww[i].pos, NETL.link_was), jumped) == LTP_PICKED) {
+            lt_owed_add(NETL.owed, &NETL.nowed, LT_KWW, NETL.kww[i].hid, NETL.kww[i].name, now);
+            NETL.st.kw_picked++;
+            if (g_net_loot_log) LOG("[loot] picked up here while enemy hid=%08x's death waits for killworld: %s (ours; a friend's copy of it, if it comes, is taken)\n",
+                                    NETL.kww[i].hid, NETL.kww[i].name);
+        }
+        NETL.kww[i--] = NETL.kww[--NETL.nkww];
+    }
+    if (NETL.nowed) lt_owed_apply(now);
+    for (int d = 0; d < LT_DEATHS; d++) {
+        LtDeath *w = &NETL.death[d];
+        if (w->kind != LTD_HELD || !w->until) continue;
+        if (net_kw_holds(w->hid)) {
+            if (w->until < now + 1000) w->until = now + 1000;  // (killworldms <= KW_WAIT_MAX = LT_DEATH_MS: a slow verdict still finds it)
+            continue;
+        }
+        if (w->until < now + 1000) w->until = now + 1000;  // (a late first look: its waiting drops are judged now)
+        uint64_t peek = lt_peek_at(w->hid);
+        int list = 0, ki = ks_find(&NETK.L, w->hid);
+        bool kt_known = false;
+        int64_t kt = 0;
+        if (ki >= 0) list = NETK.L.src[ki] == KSRC_OWN ? 1 : 2, kt_known = NETK.L.kt[ki] != KS_KT_OLD, kt = NETK.L.kt[ki];
+        int kind = lt_held_verdict(lt_death_kind(w->hid, now, peek, list, kt_known, kt));
+        bool fresh = peek && now >= peek && now - peek <= LT_REMOTE_KILL_MS;
+        if (kind == LTD_REMOTE) {
+            int ks = fresh ? lt_peek_slot(w->hid) : -1;
+            if (lt_remote_keeps(ks >= 0, lt_shares(ks), lt_sharing() > 0)) {  // (as a fresh death's: no watch, our drops stay ours)
+                NETL.st.kept++, w->until = now, w->kind = LTD_REMOTE;
+                if (g_net_loot_log) LOG("[loot] killworld verdict on hid=%08x after %llu ms: %s's kill, but his game does not share loot: our drops of it stay ours\n",
+                                        w->hid, (unsigned long long)(now - w->start), ks >= 0 ? lt_who(ks) : "a friend");
+                continue;
+            }
+            w->catchup = !fresh && ki >= 0 && NETK.L.src[ki] == KSRC_CATCH;
+            for (int i = 0; i < NETL.L.n; i++) {  // (his drops the tie rule held back for our HELD watch (lt_death_own_until): made now)
+                LtEnt *e = &NETL.L.e[i];
+                if (e->w.src == w->hid && e->w.kind == NLK_DROP && lt_gid_origin(e->w.gid) != NET.me && e->state == LTE_WAIT && !e->tries && e->retry_at > now)
+                    e->retry_at = 0;
+            }
+        }
+        w->kind = (uint8_t)kind;
+        NETL.st.deaths[kind]++;
+        if (g_net_loot_log) LOG("[loot] killworld verdict on hid=%08x after %llu ms: %s\n", w->hid, (unsigned long long)(now - w->start), LTD_TXT[kind]);
+        EV_LOG("died", "hid=%08x by=%s held_ms=%llu", w->hid, kind == LTD_OWN ? "self" : kind == LTD_REMOTE ? "peer" : "old", (unsigned long long)(now - w->start));
+    }
+    for (int i = 0; i < NETL.nkww; i++) {  // (waiting drops of a watch that has its verdict: judged by lt_dynamic from now on)
+        bool held = false;
+        for (int d = 0; d < LT_DEATHS && !held; d++) held = NETL.death[d].kind == LTD_HELD && NETL.death[d].until && NETL.death[d].hid == NETL.kww[i].hid;
+        if (!held) NETL.kww[i--] = NETL.kww[--NETL.nkww];
+    }
+}
+// (s309 review 2) lt_dynamic: a drop of a HELD death waits; it is watched for a pickup here until the verdict
+static void lt_kww_note(uint32_t hid, const LtItem *it) {
+    // (s310 nits 1, review310 NIT 1) an actor queued for delete this look (lt_owed_apply / a TAKE / a tie took its entry): its going
+    // next look is ours, not a pickup -> never watched (else a friend's copy taken for our pickup chained a second owed)
+    for (int q = 0; it->actor && q < NETL.nkillq; q++)
+        if (NETL.killq[q].actor == it->actor) return;
+    for (int i = 0; i < NETL.nkww; i++)
+        if (NETL.kww[i].id == it->id) { memcpy(NETL.kww[i].pos, it->pos, sizeof it->pos); return; }
+    if (NETL.nkww >= LT_KWW) return;  // (full: that one is not watched: the old race, see the report)
+    NETL.kww[NETL.nkww].hid = hid, NETL.kww[NETL.nkww].id = it->id;
+    memcpy(NETL.kww[NETL.nkww].pos, it->pos, sizeof it->pos);
+    snprintf(NETL.kww[NETL.nkww].name, sizeof NETL.kww[NETL.nkww].name, "%s", it->name);
+    NETL.nkww++;
 }
 
 // the enemies' deaths since the last look (linkpos_enemies: actor, feet, life as last noted; an entry goes ~1 s after its body)
 static void lt_deaths(uint64_t now) {
+    lt_held_settle(now);  // (s309 kwloot: nothing HELD with killworld 0)
     int n = NETL.enemies(NETL.ea, NETL.ep, NETL.el, LT_ENEMIES);
     if (n < 0) n = 0;
     if (n > LT_ENEMIES) n = LT_ENEMIES;
@@ -1184,7 +1550,7 @@ static void lt_deaths(uint64_t now) {
             if (ki >= 0) list = NETK.L.src[ki] == KSRC_OWN ? 1 : 2, kt_known = NETK.L.kt[ki] != KS_KT_OLD, kt = NETK.L.kt[ki];
         }
         if (f < 0 && (!NETL.en_base || (!list && !peek))) continue;  // (first seen dead, nobody's kill / our first look: not ours to judge)
-        int kind = lt_death_kind(hid, now, peek, list, kt_known, kt);
+        int kind = lt_death_kind_kw(net_kw_holds(hid), hid, lt_death_kind(hid, now, peek, list, kt_known, kt));  // (s309 kwloot: HELD)
         if (kind == LTD_REMOTE) {  // (a friend's kill: his game must share its drops, or ours stay ours)
             int ks = peek && now - peek <= LT_REMOTE_KILL_MS ? lt_peek_slot(hid) : -1;
             if (lt_remote_keeps(ks >= 0, lt_shares(ks), lt_sharing() > 0)) {
@@ -1195,6 +1561,10 @@ static void lt_deaths(uint64_t now) {
             }
         }
         int d = lt_death_start(NETL.death, LT_DEATHS, NETL.ep[i], NETL.ea[i], hid, kind, now);
+        if (kind == LTD_REMOTE && hid && !(peek && now - peek <= LT_REMOTE_KILL_MS)) {  // (s292 udpfollow: known only from his catch-up list?)
+            int ki = ks_find(&NETK.L, hid);
+            NETL.death[d].catchup = ki >= 0 && NETK.L.src[ki] == KSRC_CATCH;
+        }
         // what it held in the look before (not Link's thrown weapon it picked up): its own; what else lay near it then: not its loot
         for (int h = 0; f >= 0 && h < 2; h++)
             if (NETL.en[f].held_id[h] && lt_ring_find(&NETL.ring, NETL.en[f].held_id[h]) < 0) lt_death_held_add(&NETL.death[d], NETL.en[f].held_id[h]);
@@ -1203,10 +1573,13 @@ static void lt_deaths(uint64_t now) {
             const LtItem *p = &NETL.prev[k];
             if (!p->hid && lt_d2(p->pos, was) < LT_DEATH_R * LT_DEATH_R && !lt_death_is_held(&NETL.death[d], p->id)) lt_death_before(&NETL.death[d], p->id);
         }
-        NETL.st.deaths[kind]++;
+        if (kind == LTD_HELD) NETL.st.kw_held++;  // (counted in deaths[] at its verdict: lt_held_settle)
+        else NETL.st.deaths[kind]++;
         if (g_net_loot_log)
             LOG("[loot] died here: hid=%08x at %.1f %.1f %.1f: %s (%d items lay near it, %d held by it)\n", hid, NETL.ep[i][0], NETL.ep[i][1], NETL.ep[i][2], LTD_TXT[kind],
                 NETL.death[d].nbefore, NETL.death[d].nheld);
+        EV_LOG("died", "hid=%08x by=%s pos=%.1f,%.1f,%.1f before=%d held=%d", hid, kind == LTD_OWN ? "self" : kind == LTD_REMOTE ? "peer" : kind == LTD_HELD ? "held" : "old",
+               NETL.ep[i][0], NETL.ep[i][1], NETL.ep[i][2], NETL.death[d].nbefore, NETL.death[d].nheld);
     }
     memcpy(NETL.en, NETL.en2, sizeof NETL.en[0] * (size_t)nn), NETL.nen = nn;
     NETL.en_base = true;
@@ -1235,6 +1608,11 @@ static void lt_dynamic(LtItem *it, const float link[3], const float *lm, bool me
         if (d >= 0) {
             LtDeath *dw = &NETL.death[d];
             bool cls = lt_drop_class(it->name, lt_death_is_held(dw, it->id));
+            if (cls && dw->kind == LTD_HELD) {  // (s309 kwloot: its killer is not known yet: not judged, the next look asks again)
+                NETL.st.kw_wait++;
+                lt_kww_note(dw->hid, it);  // (s309 review 2: watched for a pickup until the verdict)
+                return;
+            }
             if (cls && dw->kind == LTD_OWN && lt_has_src_below(&NETL.L, dw->hid, NET.me, now)) {  // (a lower id announced this enemy's first)
                 dw->kind = LTD_REMOTE, NETL.st.ties_lost++;
                 LOG("[loot] tie: a lower id already has drops of enemy hid=%08x: ours of it are removed\n", dw->hid);
@@ -1244,7 +1622,15 @@ static void lt_dynamic(LtItem *it, const float link[3], const float *lm, bool me
                 if (g_net_loot_log) LOG("[loot] %s near enemy hid=%08x's death: not plainly its drop, left as it is (unshared)\n", it->name, dw->hid);
             } else if (dw->kind == LTD_OWN)
                 lt_mine(it, NLK_DROP, dw->hid, now);
-            else {
+            else if (dw->kind == LTD_REMOTE && lt_catch_rule(g_net_loot_catch, dw->catchup, lt_has_src(&NETL.L, dw->hid), dw->start, now) != LTC_REMOVE) {
+                if (lt_catch_rule(g_net_loot_catch, dw->catchup, false, dw->start, now) == LTC_WAIT) {  // (not judged: the next look asks again)
+                    NETL.st.catch_wait++;
+                    return;
+                }
+                NETL.st.catch_kept++;
+                if (g_net_loot_log) LOG("[loot] %s of enemy hid=%08x (a friend's kill from his kill list, made while we were away: none of its drops on the room's list): ours, unshared\n",
+                                        it->name, dw->hid);
+            } else {
                 lt_delete(it->actor), NETL.st.dups++;
                 if (g_net_loot_log) LOG("[loot] duplicate %s of enemy hid=%08x (%s) removed here: the killer's game shares its own\n", it->name, dw->hid,
                                         dw->kind == LTD_REMOTE ? "a friend's kill" : "our old kill again");
@@ -1274,11 +1660,62 @@ static void lt_dynamic(LtItem *it, const float link[3], const float *lm, bool me
     if (lt_seen_step(&NETL.seen[s], it->pos, held || flying, now)) lt_mine(it, r >= 0 && NETL.ring.thrown[r] ? NLK_THROWN : NLK_FELL, 0, now);
 }
 
+// s302 loot lab: live "set lootnear <m>" (0 = off, default): every 5 s one block of the loot items within <m> m of Link, so a
+// scripted pick on the other copy gets PASS / FAIL from this log (the item's HashId gone here, or its state 3 = being deleted).
+// Read only: names, HashId, the actor state byte (+0x64: 0 being made, 1 awake, 2 asleep, 3 being deleted), alive, distance,
+// and whether a friend's take of that HashId is on our list (fr = its origin slot, -1 none). Never wakes or calls anything.
+static int g_loot_near;
+static uint64_t lt_near_next;
+// Read-only helper: -1 no flag / unreadable, 0 clear, 1 set
+static int lt_flag_val(const char *name, uint32_t hid) {
+    uint64_t mgr = NETL.s_gdt ? lt_q(NETL.s_gdt) : 0, pb = mgr ? lt_q(mgr + 0xbd8) : 0, buf = pb ? lt_q(pb) : 0;
+    if (!buf || !hid || !name || !name[0]) return -1;
+    for (int k = 0; k < 4; k++) {
+        char flag[128];
+        lt_flag_name(flag, sizeof flag, LT_FLAG_MAPS[k], name, hid);
+        uint64_t v = lt_gdt_find(lt_rd, buf, lt_crc32(flag));
+        if (v) return (lt_d(v) & 1) ? 1 : 0;
+    }
+    return -1;
+}
+static void lt_near_diag(uint64_t player, const float link[3], uint64_t now) {
+    if (g_loot_near <= 0 || now < lt_near_next) return;
+    lt_near_next = now + 5000;
+    float r2 = (float)g_loot_near * (float)g_loot_near;
+    int na = lt_all_actors(lt_q(player + 0x68), NETL.actors, LT_ACTORS), n = 0;
+    LOG("[lootnear] begin t=%llu link=%.1f,%.1f,%.1f r=%d\n", (unsigned long long)(now / 1000), link[0], link[1], link[2], g_loot_near);
+    for (int i = 0; i < na && n < 64; i++) {
+        uint64_t a = NETL.actors[i];
+        const char *nm = NETL.api->actor_name(a);
+        if (!nm || !lt_is_loot(nm)) continue;
+        float m[12];
+        if (!lt_rd(a + 0x398, m, sizeof m) || !isfinite(m[3]) || !isfinite(m[7]) || !isfinite(m[11])) continue;
+        float p[3] = {m[3], m[7], m[11]}, d2 = lt_d2(p, link);
+        if (d2 > r2) continue;
+        uint32_t h1 = lt_hid(a), hid = h1 ? h1 : lt_d(a + 0x640);
+        int mi = hid ? lt_map_find(&NETL.M, hid) : -1;
+        uint64_t unit = lt_q(a + 0x68);
+        uint32_t id = lt_d(a + 0x60);
+        int st = (int)lt_b(a + 0x64, 255), al = lt_alive(a, unit, id) ? 1 : 0, hn = lt_in_hand(a) ? 1 : 0;
+        int fr = mi >= 0 ? (int)NETL.M.origin[mi] : -1, fl = hid ? lt_flag_val(nm, hid) : -1, fst = mi >= 0 ? (int)NETL.M.fst[mi] : -1;
+        float dist = sqrtf(d2);
+        n++;
+        LOG("[lootnear] %s hid=%08x st=%d alive=%d hand=%d d=%.1f fr=%d at=%.1f,%.1f,%.1f id=%u fl=%d fst=%d\n",
+            nm, hid, st, al, hn, dist, fr, p[0], p[1], p[2], id, fl, fst);
+        { char evb[48]; EV_LOG("loot.near", "name=%s hid=%08x id=%u st=%d alive=%d hand=%d d=%.1f fr=%d fl=%d fst=%d pos=%.1f,%.1f,%.1f",
+                               ev_tok(nm, evb, sizeof evb), hid, id, st, al, hn, dist, fr, fl, fst, p[0], p[1], p[2]); }
+    }
+    LOG("[lootnear] end n=%d (actors %d, friends' taken map items %d)\n", n, na, NETL.M.n);
+}
+#include "sora_chestnear.h"  // (s309 chest: live "set chestnear <m>", a read-only block of the chests near Link: cn_diag, cn_live_set)
+
 static void lt_scan(const float link[3], uint64_t now, bool share) {
     uint64_t player = lt_player();
     if (!player) { NETL.st.no_player++; return; }
     if (!NETL.said_player) NETL.said_player = true, LOG("[loot] the player actor: %s\n", NETL.api->actor_name(player));
     NETL.st.scans++;
+    lt_near_diag(player, link, now);
+    cn_diag(player, link, now);  // (s309 chest, key chestnear: 0 = nothing read)
     float jx = link[0] - NETL.link_was[0], jz = link[2] - NETL.link_was[2];
     bool jumped = !NETL.have_link || jx * jx + jz * jz > LT_JUMP_R * LT_JUMP_R;
     memcpy(NETL.link_was, link, sizeof NETL.link_was), NETL.have_link = true;
@@ -1317,10 +1754,63 @@ static void lt_scan(const float link[3], uint64_t now, bool share) {
         int mi = lt_map_find(&NETL.M, it->hid);
         if (mi >= 0) {
             if (NETL.M.origin[mi] == NET.me) continue;  // (our own pickup: the game's own rules bring it back, or not)
-            if (lt_out_lately(it->id, now)) continue;
-            bool ok = lt_take_out(it->actor, it->pos);
+            int fc = lt_map_flag_check(&NETL.M, mi, it->name);  // (s293 mpsec5 F2: the flag from OUR actor's name + HashId)
+            if (fc > 0) {
+                if (NETL.nflagq < LT_FLAGQ) {
+                    NETL.flagq[NETL.nflagq].hid = it->hid;
+                    snprintf(NETL.flagq[NETL.nflagq].name, sizeof NETL.flagq[NETL.nflagq].name, "%s", it->name);
+                    NETL.nflagq++;
+                } else
+                    NETL.st.flagq_full++, NETL.M.fst[mi] = 0;  // (tried again on the next look)
+            } else if (fc == -2) {
+                if (!NETL.st.flag_name_bad++ || g_net_loot_log)
+                    LOG("[loot] a friend's map item hid=%08x says \"%s\", our actor of that HashId is %s: refused (no flag, not taken out; counted)\n", it->hid,
+                        NETL.M.name[mi], it->name);
+            }
+            if (fc < 0) continue;
+            if (lt_hid_in_hand(it->hid)) {  // (s295: the same HashId is in OUR hands = our equipped one: never taken out for a friend)
+                static bool said;
+                if (!said || g_net_loot_log) LOG("[loot] map item %s hid=%08x: a friend's take names a HashId our hands carry: not taken out (s295 guard)\n", it->name, it->hid);
+                said = true;
+                continue;
+            }
+            if (lt_stuck_quit(it->hid) || lt_out_lately(it->id, now)) continue;
+            int why = 0, ok = lt_take_out(it->actor, it->pos, &why);
+            if (ok < 0) {  // (s293 lootcrash: not woken, nothing called; tried again on a look 5 s on)
+                if (g_net_loot_st0 && why == SWGR_MAKING && !lt_st0_may(&NETL.st0q, it->hid)) {  // (s306 loot: the cap)
+                    if (!NETL.st0_capped++ || g_net_loot_log)
+                        LOG("[loot] map item %s hid=%08x id=%u: state 0 here again after %d deletes: not deleted again (s306 cap; the wake guard path)\n",
+                            it->name, it->hid, it->id, LT_ST0_MAX);
+                } else if (g_net_loot_st0 && why == SWGR_MAKING) {
+                    if (lt_call2(NETL.s_del, it->actor, 0, NULL)) {
+                        NETL.st.st0_del++;
+                        lt_stuck_clear(it->hid);
+                        if (g_net_loot_log)
+                            LOG("[loot] map item %s hid=%08x id=%u actor=%llx state 0 here: deleted, not woken (s303)\n",
+                                it->name, it->hid, it->id, (unsigned long long)it->actor);
+                        { char evb[48]; EV_LOG("loot.out", "name=%s hid=%08x id=%u actor=%llx res=st0_del",
+                                               ev_tok(it->name, evb, sizeof evb), it->hid, it->id, (unsigned long long)it->actor); }
+                        continue;
+                    }
+                }
+                NETL.st.wake_refused++;
+                if (lt_stuck_refused(it->name, it->hid, now)) continue;
+                if (g_net_loot_log || !NETL.said_wake)
+                    LOG("[loot] map item %s hid=%08x id=%u actor=%llx here: a friend took it, NOT taken out yet: %s (wake guard; again in 5 s%s)\n",
+                        it->name, it->hid, it->id, (unsigned long long)it->actor,
+                        swg_why_txt(why), NETL.said_wake ? "" : "; the next ones under netlootlog");
+                { char evb[48]; EV_LOG("loot.out", "name=%s hid=%08x id=%u actor=%llx res=refused why=%d",
+                                       ev_tok(it->name, evb, sizeof evb), it->hid, it->id, (unsigned long long)it->actor, why); }
+                NETL.said_wake = true;
+                continue;
+            }
             NETL.st.map_out += ok;
-            if (g_net_loot_log) LOG("[loot] map item %s hid=%08x here: a friend took it, %s\n", it->name, it->hid, ok ? "taken out" : "take_out refused");
+            if (ok) lt_stuck_clear(it->hid);
+            if (g_net_loot_log)
+                LOG("[loot] map item %s hid=%08x id=%u actor=%llx here: a friend took it, %s\n",
+                    it->name, it->hid, it->id, (unsigned long long)it->actor, ok ? "taken out" : "take_out refused");
+            { char evb[48]; EV_LOG("loot.out", "name=%s hid=%08x id=%u actor=%llx res=%s",
+                                   ev_tok(it->name, evb, sizeof evb), it->hid, it->id, (unsigned long long)it->actor, ok ? "ok" : "fail"); }
             continue;
         }
         if (!share || lt_d2(it->pos, link) > LT_MAP_R * LT_MAP_R) continue;
@@ -1344,9 +1834,12 @@ static void lt_scan(const float link[3], uint64_t now, bool share) {
         bool alive = lt_alive_w(NETL.mapw[w].actor, &NETL.mapw[w].unit, &NETL.mapw[w].id), hand = alive && lt_in_hand(NETL.mapw[w].actor);
         float d2 = lt_d2(NETL.mapw[w].pos, link);
         if (alive && !hand && d2 < (LT_MAP_R + 2) * (LT_MAP_R + 2)) continue;
-        if (lt_map_picked(alive, hand, d2, jumped)) {
+        if (lt_map_picked(alive, hand, d2, jumped) && lt_hid_in_hand(NETL.mapw[w].hid)) {  // (s295: our equipped one made anew, not a pickup)
+            if (g_net_loot_log) LOG("[loot] map item %s hid=%08x gone near us but its HashId is in our hands now: no pickup (s295 guard)\n", NETL.mapw[w].name, NETL.mapw[w].hid);
+        } else if (lt_map_picked(alive, hand, d2, jumped)) {
             if (lt_map_add(&NETL.M, NETL.mapw[w].hid, NET.me, NETL.mapw[w].name) == 1) lt_q_map(NETL.mapw[w].hid, NETL.mapw[w].name);
             if (g_net_loot_log) LOG("[loot] map item %s hid=%08x picked up here: taken out in the others' worlds too\n", NETL.mapw[w].name, NETL.mapw[w].hid);
+            { char evb[48]; EV_LOG("loot.pick", "kind=map name=%s hid=%08x", ev_tok(NETL.mapw[w].name, evb, sizeof evb), NETL.mapw[w].hid); }
         }
         memset(&NETL.mapw[w], 0, sizeof NETL.mapw[w]);
     }
@@ -1405,10 +1898,11 @@ static void lt_scan(const float link[3], uint64_t now, bool share) {
             if (lt_rd(e->actor + 0x398, m, sizeof m) && isfinite(m[3]) && isfinite(m[7]) && isfinite(m[11])) e->here[0] = m[3], e->here[1] = m[7], e->here[2] = m[11];
             continue;
         }
-        int pk = lt_pick(alive, hand, lt_d2(e->here, link));
+        int pk = lt_pick(alive, hand, lt_d2(e->here, link), jumped);
         if (pk == LTP_PICKED) {
             uint32_t gid = e->w.gid;
             if (g_net_loot_log) LOG("[loot] picked up here: %s (gid %08x, %s)%s: gone for everyone\n", e->w.name, gid, mine ? "ours" : "a friend's", hand ? ", into his hand" : "");
+            { char evb[48]; EV_LOG("loot.pick", "kind=dyn name=%s gid=%08x by=%s hand=%d", ev_tok(e->w.name, evb, sizeof evb), gid, mine ? "self" : "peer", hand ? 1 : 0); }
             NETL.st.picked++;
             lt_q_take(gid);
             lt_take(&NETL.L, gid, NULL);
@@ -1441,14 +1935,39 @@ static void lt_idle(const float *link_pos) {
     lt_orphans_tick();
 }
 
+// (neon #7) save load / Continue / loading screen transition: BotW tears down dynamic actors, so dead LTE_HERE entries
+// move back to LTE_WAIT (never LTP_PICKED / NLO_TAKE) and fst==1 map revival flags reset to 0 for the newly loaded save
+static void net_loot_on_load(void) {
+    for (int i = 0; i < NETL.L.n; i++) {
+        LtEnt *e = &NETL.L.e[i];
+        if (e->state == LTE_HERE && (!e->actor || !lt_alive_w(e->actor, &e->unit, &e->id)))
+            e->state = LTE_WAIT, e->actor = 0, e->unit = 0, e->id = 0, e->made_at = 0, e->retry_at = 0, e->tries = 0;
+    }
+    for (int i = 0; i < NETL.M.n; i++)
+        if (NETL.M.fst[i] == 1) NETL.M.fst[i] = 0;
+    NETL.base = false, NETL.have_link = false, NETL.en_base = false, NETL.nen = 0;
+    memset(NETL.seen, 0, sizeof NETL.seen), memset(NETL.mapw, 0, sizeof NETL.mapw), NETL.nprev = 0;
+    EV_LOG("loot.load", "stuck=%s n=%d key=%d", g_net_loot_load ? "cleared" : "kept", NETL.nstuck, g_net_loot_load ? 1 : 0);  // (log only: the count is before the clear below)
+    if (g_net_loot_load) {  // (s306 loot, s305 mpbugs305 diff 1) a Continue / an older save brings a given-up map item back awake
+        int quit = 0;       // (st=1, its flag not in that save): its HashId is tried again, so it is taken out instead of staying a duplicate
+        for (int i = 0; i < LT_STUCK; i++) quit += NETL.stuck[i].quit;
+        if (g_net_loot_log && (NETL.nstuck || quit))
+            LOG("[loot] load: the wake guard's %d give-ups forgotten (netlootload 1): those map items are tried again\n", quit);
+        memset(NETL.stuck, 0, sizeof NETL.stuck), NETL.nstuck = 0, NETL.load_clr++;
+        // NETL.outs is left alone on purpose: it only holds an actor id for 5 s. After a real teardown every old id is gone (the
+        // new actors have new ids: GUESS, BaseProc ids count up), so wiping it frees nothing; after a "load" with no teardown
+        // (load_latch's no-card case) wiping it would ask the game again for an actor we took out a moment ago (s_gone + s_out).
+    }
+}
+
 // every net_tick (after the receive and net_kills_tick): link_pos NULL = not driven (nothing looked at, nothing called)
 static void net_loot_tick(const float *link_pos, uint64_t now) {
     if (!g_net_loot) { lt_idle(link_pos); return; }
     lt_bind();
     if (!NETL.said) NETL.said = true, LOG("[loot] netloot 1: %s\n", lt_sites_txt());
     if (!NETL.sites) return;
-    if (!NET.melty) {
-        if (!NETL.said_udp) NETL.said_udp = true, LOG("[loot] netloot: Melty rooms only (this net session is not one): nothing shared\n");
+    if (!net_room_path()) {  // (s292: a UDP room counts: a room key + netrel 1 + udproom 1)
+        if (!NETL.said_udp) NETL.said_udp = true, LOG("[loot] netloot: rooms only (a Melty room, or a UDP room with a room key; this net session is not one): nothing shared\n");
         return;
     }
     for (int k = 0; k < NET_MAX_PEERS; k++) {  // (someone new in a slot: our list goes out to him)
@@ -1476,6 +1995,8 @@ static void net_loot_tick(const float *link_pos, uint64_t now) {
     }
     uint32_t ps = 0;
     if (NETL.s_pause && lt_rd(NETL.s_pause, &ps, 4) && ps != 0) NETL.menu_at = now;  // (0 playing, 2 the pause menu / map)
+    if (NET.loading) NETL.saw_loading = true;
+    else if (NETL.saw_loading) NETL.saw_loading = false, net_loot_on_load();
     bool work = share || NETL.L.n || NETL.M.n || NETL.nflagq || NETL.norphan || NETL.nkillq;  // (alone: our pickups of listed items still count)
     if (!work || !link_pos || NET.loading || now < NETL.next_scan) { lt_flush(); return; }
     if (ps != 0) { NETL.st.paused++; lt_flush(); return; }
@@ -1525,6 +2046,8 @@ static void net_loot_reset(uint64_t now) {
     NETL.ctr = (uint32_t)(now * 2246822519u >> 7) & 0xffffffu;
     memset(NETL.joined, 0, sizeof NETL.joined), memset(NETL.share, 0, sizeof NETL.share), memset(NETL.share_j, 0, sizeof NETL.share_j);
     NETL.said_udp = false, NETL.state_due = false;
+    memset(NETL.stuck, 0, sizeof NETL.stuck), NETL.nstuck = 0;  // (s301: a new room tries every item again)
+    memset(&NETL.st0q, 0, sizeof NETL.st0q);  // (s306 loot: netlootst0's cap starts anew)
 }
 
 static bool net_loot_live_set(const char *key, int v) {
@@ -1545,6 +2068,31 @@ static bool net_loot_live_set(const char *key, int v) {
         return true;
     }
     if (!strcmp(key, "netlootlog")) { g_net_loot_log = v != 0; return true; }
+    if (cn_live_set(key, v)) return true;  // (s309 chest: chestnear)
+    if (!strcmp(key, "lootnear")) { g_loot_near = v < 0 ? 0 : v > 200 ? 200 : v; lt_near_next = 0; return true; }  // (s302 loot lab)
+    if (!strcmp(key, "netlootcatch")) {  // (s292 udpfollow)
+        if (g_net_loot_catch == (v != 0)) return true;
+        g_net_loot_catch = v != 0;
+        LOG("[loot] netlootcatch %d: %s\n", (int)g_net_loot_catch, g_net_loot_catch
+            ? "a friend's kill known only from his kill list at our join keeps our drops of it when none of its drops are on the room's list (it died while we were away)"
+            : "off: a friend's kill always removes our drops of it (his game shares its own), as before");
+        return true;
+    }
+    if (!strcmp(key, "netlootst0")) {  // (s303, neon P1 Step B)
+        if (g_net_loot_st0 == (v != 0)) return true;
+        g_net_loot_st0 = v != 0;
+        if (g_net_loot_st0) LOG("[loot] netlootst0 1 (each HashId: at most %d state-0 deletes, s306 cap)\n", LT_ST0_MAX);
+        else LOG("[loot] netlootst0 0\n");
+        return true;
+    }
+    if (!strcmp(key, "netlootload")) {  // (s306 loot, s305 mpbugs305 diff 1)
+        if (g_net_loot_load == (v != 0)) return true;
+        g_net_loot_load = v != 0;
+        LOG("[loot] netlootload %d: %s\n", (int)g_net_loot_load, g_net_loot_load
+            ? "a load / Continue forgets the wake guard's give-ups: a taken map item the load brings back awake is taken out again"
+            : "off: a given-up map item stays given up across loads (as before)");
+        return true;
+    }
     return false;
 }
 
@@ -1556,19 +2104,22 @@ static void net_loot_diag(void) {
         else if (NETL.L.e[i].state != LTE_GONE) wait++;
     }
     LOG("[loot] %s, %s: list %d (ours here %d, copies here %d, to make %d), map items taken %d; friends sharing %d (states in %u); "
-        "deaths own %u friend %u old %u, friends' kills kept (his game does not share) %u; ours %u, "
+        "deaths own %u friend %u old %u, friends' kills kept (his game does not share) %u, kills from his list kept (made while we were away, netlootcatch %d) %u waited %u; ours %u, "
         "duplicates removed %u, left %u, hushed %u, fell %u, thrown %u (looks still in flight for netshots %u), our breaks %u (their drops taken as ours %u), "
         "friends' pushed ones that broke here %u (their drops removed %u); adds out %u in %u (dup %u, taken %u), takes out %u in %u (hit %u), "
-        "map out %u in %u taken out %u, flags set %u had %u none %u refused %u (queue full %u); made %u, make fails %u, lost %u, picked %u, "
-        "gone here %u; ties lost %u waited %u; bad %u, off %u, pkts %u, unsent %u, expired %u, moon %u, paused %u, not in frame %u, "
+        "map out %u in %u taken out %u (not yet: wake guard %u, st0_del %u, st0 capped %u, given up %u, load clears %u (netlootload %d)), flags set %u had %u none %u refused %u (queue full %u, wrong name %u); made %u, make fails %u, lost %u, picked %u, "
+        "gone here %u; ties lost %u waited %u; refused (UDP room): takes from afar %u, adds of another origin %u; bad %u, off %u, pkts %u, unsent %u, expired %u, moon %u, paused %u, not in frame %u, "
         "kill queue full %u, no player %u, HashIds that differ %u; scans %u, a look %u us (max %u, avg %u)\n",
         g_net_loot ? "ON" : "off (set netloot 1)", NETL.tried ? lt_sites_txt() : "not bound yet", NETL.L.n, mine, made, wait, NETL.M.n, lt_sharing(),
-        NETL.st.state_rx, NETL.st.deaths[0], NETL.st.deaths[1], NETL.st.deaths[2], NETL.st.kept, NETL.st.ours, NETL.st.dups, NETL.st.left, NETL.st.hushed, NETL.st.fell, NETL.st.thrown, NETL.st.flying, NETL.st.broke, NETL.st.broke_items,
+        NETL.st.state_rx, NETL.st.deaths[0], NETL.st.deaths[1], NETL.st.deaths[2], NETL.st.kept, (int)g_net_loot_catch, NETL.st.catch_kept, NETL.st.catch_wait, NETL.st.ours, NETL.st.dups, NETL.st.left, NETL.st.hushed, NETL.st.fell, NETL.st.thrown, NETL.st.flying, NETL.st.broke, NETL.st.broke_items,
         NETL.st.follow, NETL.st.follow_items, NETL.st.add_tx,
         NETL.st.add_rx, NETL.st.add_dup, NETL.st.add_tomb, NETL.st.take_tx, NETL.st.take_rx, NETL.st.take_hit, NETL.st.map_tx, NETL.st.map_rx,
-        NETL.st.map_out, NETL.st.flags_ok, NETL.st.flags_had, NETL.st.flags_none, NETL.st.flags_fail, NETL.st.flagq_full, NETL.st.made,
-        NETL.st.make_fail, NETL.st.lost_made, NETL.st.picked, NETL.st.gone_here, NETL.st.ties_lost, NETL.st.ties_wait, NETL.st.rx_bad, NETL.st.rx_off,
+        NETL.st.map_out, NETL.st.wake_refused, NETL.st.st0_del, NETL.st0_capped, NETL.wake_gaveup, NETL.load_clr, (int)g_net_loot_load, NETL.st.flags_ok, NETL.st.flags_had, NETL.st.flags_none, NETL.st.flags_fail, NETL.st.flagq_full, NETL.st.flag_name_bad, NETL.st.made,
+        NETL.st.make_fail, NETL.st.lost_made, NETL.st.picked, NETL.st.gone_here, NETL.st.ties_lost, NETL.st.ties_wait, NETL.st.take_far, NETL.st.add_org, NETL.st.rx_bad, NETL.st.rx_off,
         NETL.st.pkt_tx, NETL.st.unsent, NETL.st.expired, NETL.st.moon_clr, NETL.st.paused, NETL.st.not_frame, NETL.st.killq_full, NETL.st.no_player,
         NETL.st.hid_alt, NETL.st.scans, NETL.cost_last, NETL.cost_max, NETL.cost_n ? (uint32_t)(NETL.cost_sum / NETL.cost_n) : 0);
+    if (NETL.st.kw_held)  // (s309 kwloot: only after killworld held a death here; its verdicts are in the deaths counts above)
+        LOG("[loot] killworld: deaths held for the verdict %u, drop looks that waited %u, picked up while waiting %u (friends' drops taken for them %u)\n",
+            NETL.st.kw_held, NETL.st.kw_wait, NETL.st.kw_picked, NETL.st.kw_owed);
 }
 #endif  // NET_LOOT_GLUE

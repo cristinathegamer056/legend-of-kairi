@@ -3,6 +3,9 @@
 //   clang -O1 -g -Wall -Wextra -DSORA_UPDRAFT_TEST -Iruntime runtime/test/updraft_test.c -o build_h/updraft_test.exe
 // Optional: updraft_test.exe <updrafts.txt> parses a real file and checks that every column finds itself at its centre.
 #include <stdio.h>
+#ifndef SORA_UPDRAFT_TEST
+#define SORA_UPDRAFT_TEST  // (s293) the pure part only: a plain build no longer needs -D (sora_path / LOG live in sora.c)
+#endif
 #include "sora_updraft.h"
 
 static int fails, runs;

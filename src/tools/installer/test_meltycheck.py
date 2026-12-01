@@ -51,6 +51,7 @@ def t_scan(d):
 def t_mkzip():
     assert "SAVAGEWIND_SORA_SOLO=1\n" in mkzip.KAIRI_ENV_GITHUB and "SOLO" not in mkzip.KAIRI_ENV
     assert mkzip.KAIRI_ENV_GITHUB.startswith(mkzip.KAIRI_ENV)
+    assert "\nSAVAGEWIND_VK_VDYN=0\n" in mkzip.KAIRI_ENV  # (s293 polish1: a plain start = the launchers' vertex-copy setting)
     r = subprocess.run([sys.executable, os.path.join(HERE, "mkzip.py"), "--kit", "x", "--out", "y", "--src-commit", "z"],
                        capture_output=True, text=True)
     assert r.returncode == 2 and "--track" in r.stderr, (r.returncode, r.stderr[-300:])

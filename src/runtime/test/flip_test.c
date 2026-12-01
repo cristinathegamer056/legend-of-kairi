@@ -100,11 +100,34 @@ int main(int argc, char **argv) {
     key_on(dir, "sora_net_shots.h", "netrunes", "g_net_runes", "1");
     key_on(dir, "sora_net_objs.h", "netobjs", "g_net_objs", "1");
     key_on(dir, "sora_net_objs.h", "nethorse", "g_net_horse", "1");  // (s291)
+    key_on(dir, "sora_net_objs.h", "nethorsefar", "g_net_horse_far", "250");  // (s292 melty26: lab s292b (u), the user's D3)
     key_on(dir, "sora_nopause.h", "netnopause", "g_np_key", "1");  // (s291)
     key_on(dir, "sora_slate.h", "slateeata", "g_sk_eat_a", "1");  // (s292)
     key_on(dir, "sora_slate.h", "slatekeep", "g_sk_keep", "1");  // (s292)
     key_on(dir, "sora_carry.h", "carryheld", "g_carry_held", "1");  // (s292)
     key_on(dir, "sora.c", "malnoflinch", "g_malnoflinch", "1");  // (s292 release audit)
+    key_on(dir, "sora_net_kills.h", "killsroommoon", "g_net_kills_room", "true");  // (s292d kills lab A)
+    key_on(dir, "sora_net_objs.h", "netmaghold", "g_net_mag_hold", "1");  // (s292g magslam lab: no tug of war)
+    key_on(dir, "sora_net_objs.h", "magslam", "g_magslam", "1");  // (s292g magslam lab: duel knock-down)
+    key_on_in(dir, "sora_net_edmg.h", "edmgcarry", "g_net_edmg_carry", "1", "sora_net_kills.h");  // (s292d kills lab B)
+    key_on_in(dir, "sora_net_edmg.h", "edmgsend", "g_net_edmg_send", "1", "sora_net_kills.h");  // (s292f losthit lab)
+    key_on_in(dir, "sora_net_esync.h", "eskilled", "g_net_eskilled", "true", "sora_net_kills.h");  // (s292d kills lab C)
+    // (s292d kills lab A) mclockmid is a field of sora_clock.h's CK struct, not a static: its designated initializer says .mid = 1
+    {
+        char *ck = slurp(dir, "sora_clock.h");
+        CHECK(ck != NULL);
+        if (ck) {
+            const char *d = strstr(ck, "\n} CK = {");
+            const char *e = d ? strchr(d, ';') : NULL;
+            const char *m = d ? strstr(d, ".mid = 1") : NULL;
+            bool ok = d && e && m && m < e && strstr(d + 1, "\n} CK = {") == NULL;
+            CHECK(ok);
+            bool parsed = strstr(ck, "\"mclockmid\"") != NULL;
+            CHECK(parsed);
+            printf("  %-12s %-20s %-6s %s\n", "mclockmid", "sora_clock.h", ok ? "1" : "?", ok && parsed ? "default ON" : "NOT ON");
+            free(ck);
+        }
+    }
     // the room line for the ones whose live "on" step checked the exe (sora_net_flip.h), hooked once in sora_net.h
     {
         char *net = slurp(dir, "sora_net.h");

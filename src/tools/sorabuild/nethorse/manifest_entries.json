@@ -1,0 +1,274 @@
+{
+ "files": {
+  "overlay/Actor/ActorInfo.product.sbyml": {
+   "sha256": "fafb6cf219902b999d380a99017b1622cabcfdf9e51bdf0c2c393180be34822d",
+   "size": 832663
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameROMMotorcycle.sbactorpack": {
+   "sha256": "124458309efd12bfc84fb75f066af0ded802ff563afa37afce216f76b1440e27",
+   "size": 2587
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse.sbactorpack": {
+   "sha256": "3df6554f8537beb6c28069e4c189130a97154755eea0a44eed5d809d55dc67e9",
+   "size": 10436
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse00L.sbactorpack": {
+   "sha256": "0c3e9884e649ab4697b615671de847b00e6a2d259c58ab3575901eac9e9f953c",
+   "size": 6400
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse00S.sbactorpack": {
+   "sha256": "cfb98d5b6a31b6326727d650164b29daf6c7631143ccf4ba30aa68e9098be938",
+   "size": 6336
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse01.sbactorpack": {
+   "sha256": "bdce7255a3bd9ea6cff259983878fbfb63a9a9d3116609ff6b0e2bbad75fe004",
+   "size": 10470
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse02.sbactorpack": {
+   "sha256": "e83a82cd78a5e21ac1e6565c2c34134cc1db9afbedde155a44220987d724affc",
+   "size": 10463
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse03.sbactorpack": {
+   "sha256": "6cbc577059192f8f6db1a163ac456e420b6328c8a521d36d5a950c380f0d88e2",
+   "size": 10479
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse04.sbactorpack": {
+   "sha256": "36de579568c5aaafa54b264ee19604104c77d7ef136ffb61d63045f28b7e80a8",
+   "size": 10456
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse05.sbactorpack": {
+   "sha256": "ae8a348b04f0576430ef02a44330c7be67f4aeaf32df6f2480c6306c27390333",
+   "size": 10510
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse06.sbactorpack": {
+   "sha256": "0110b6c45a1bceb2c1c85ea5162636fa3bb935541850eb5e950cb1c3e61da9bf",
+   "size": 10482
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse07.sbactorpack": {
+   "sha256": "8402e643ba44a6d955b8d21ad9428a32eb0a4d6efc2c94d30bb56e89d46ef778",
+   "size": 10576
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse08.sbactorpack": {
+   "sha256": "01067934d681442b3bdae5e0fa71914a4d825d60cd10fa8074b86ca37a1ba387",
+   "size": 10515
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse09.sbactorpack": {
+   "sha256": "85c54911dcd59d178f5574ab4492fcc762f7f5f510b916986d03c8cb52b7fc87",
+   "size": 10436
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse10.sbactorpack": {
+   "sha256": "4ef3947f5520da30e9d77935ef6497e7d1c158babc192873326e19215ea9ae84",
+   "size": 10508
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse11.sbactorpack": {
+   "sha256": "ddf370192b318c62cddb9985b98c2a4f383480e6e217ffe64014a8b9a48ffcda",
+   "size": 10460
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse12.sbactorpack": {
+   "sha256": "6bd671f52ae6626a5d2412c2ad08673d43101b60f3013df2d92a387d54055783",
+   "size": 10475
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse13.sbactorpack": {
+   "sha256": "dfda3f460a6a66ff83ff0bd64f5584e840b036e8db5ebd2ad61e64ddbc3aaa94",
+   "size": 10500
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse14.sbactorpack": {
+   "sha256": "c0f885f0a6c7bf2b596147d9cf5275da311c0db8518388349175f6d776bf0a9c",
+   "size": 10457
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse15.sbactorpack": {
+   "sha256": "f23288b044c1bcfc7aa9676656dd35616a2f02b966fdd3461420d1b0a4351fd0",
+   "size": 10489
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse16.sbactorpack": {
+   "sha256": "909a14692cef0d624c44d7e3b5c3c320212174aee52e9896ee552df3ffdb46ed",
+   "size": 10458
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse17.sbactorpack": {
+   "sha256": "a23eeb90228a3dd8ddf6d434d1705c0b9d0e411a026f2114775a53462c5c95d0",
+   "size": 10503
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse18.sbactorpack": {
+   "sha256": "144d699b7f0091be81533bd4e5d8cf0eaca3453324495d13b75e9ceb5b06a409",
+   "size": 10483
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse19.sbactorpack": {
+   "sha256": "279f469e83b7d7a3facbdd9e0a2791cd353d061863b8afd456c12dc4811e4cdf",
+   "size": 10474
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse20.sbactorpack": {
+   "sha256": "02d167b0ab0873fd63e0c7318f98635490a1d1bc243a7bc6623b9a5b45f4dfc8",
+   "size": 10481
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse21.sbactorpack": {
+   "sha256": "a60a63e02f589d553fd4de80f0834e34f7244e6fa93ad463c8e3dbfecec937d5",
+   "size": 10461
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse22.sbactorpack": {
+   "sha256": "79ec8120e4055d16ac7b567b591db0ac92fc1a0af0f22b0de8d9fa8c5358eb9f",
+   "size": 10530
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorse23.sbactorpack": {
+   "sha256": "44da78f0f69548e66b4c0f67879c43ff55820ff550ee83fa516cd5915c416128",
+   "size": 10501
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseBone.sbactorpack": {
+   "sha256": "1ba51b607b45ccf48d52b13da38c08d5df0f67a80004e9ae7635a85a34817387",
+   "size": 6296
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseBone_AllDay.sbactorpack": {
+   "sha256": "d10c2a87235bfe4251e6dad24580dc2e5476c508d18d4f63ace3697568e62a19",
+   "size": 6311
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseEpona.sbactorpack": {
+   "sha256": "a595a16710197a47036de4248bd3410e6c6668d69356b9fd090f6976e7813fc9",
+   "size": 10456
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseNushi.sbactorpack": {
+   "sha256": "9716fad3e7abf8aa2c2b6aedc72a447872106f1f85e813de2acccdaf4dc2c9dd",
+   "size": 6525
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_00.sbactorpack": {
+   "sha256": "1e7d4b4b1d1fbe2a8c4b4326e5b321a2e5f0ab5c89aa70979116d6fef3bc56a9",
+   "size": 1953
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_00L.sbactorpack": {
+   "sha256": "e186284022e79764af428113ae9e2eb4021bcefa29d08368357c9e83565ab884",
+   "size": 1956
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_01.sbactorpack": {
+   "sha256": "408cc6679e27fb51562ad3c2a1cea4b39ad29af23b0fbd92adc6a7fac7d66765",
+   "size": 1956
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_02.sbactorpack": {
+   "sha256": "6d20373be10de6779be674b853407ad24ac89cbdbaba7ed69bdb00eccc3cce40",
+   "size": 1952
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_03.sbactorpack": {
+   "sha256": "0ced78fd19f51ad2f1fd8badfc93fb12d68b09e17046a0968da66af45929e6f4",
+   "size": 1953
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_04.sbactorpack": {
+   "sha256": "fcac0b7db9d67114107caf81190d288f6fd895c6bb96f66806f74bf3b0236b1f",
+   "size": 1953
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_05.sbactorpack": {
+   "sha256": "310ad67e3f90d0e7159d2cb62931f1bf3cf3a2273e52baa90c1f10a1e7066caf",
+   "size": 1953
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_06.sbactorpack": {
+   "sha256": "ea3a926e81fd2896ce553c5504fb3ba58e279489f050c9d1dde9a683271cc07b",
+   "size": 1952
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseReins_10.sbactorpack": {
+   "sha256": "2ec3ec7582ae669840d6789488e3ec7405d212b7eb92205004c87891894e11f7",
+   "size": 1953
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_00.sbactorpack": {
+   "sha256": "3fd2cbc9561047692c0202f1f775e1a09f16f15ecb83746f30e1672b8d283ef2",
+   "size": 1955
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_00L.sbactorpack": {
+   "sha256": "20158b7ceb32201c0dca1d6db0ed30daa290a0d54ef9748b16d49269c00bea98",
+   "size": 1956
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_00S.sbactorpack": {
+   "sha256": "8ef9c313f3d41d8bc09c03872ae2c15c7a44c5c044666adb5cad75c3fb978188",
+   "size": 1965
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_01.sbactorpack": {
+   "sha256": "2282b93290e00c7043010ecbad5b9c117e815bcd16cbd9d002bc4ef015c95dc7",
+   "size": 1955
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_02.sbactorpack": {
+   "sha256": "11544bf5feb107b6cdbfa6673e4810cd4fa533dbe4745921578b8875f14341da",
+   "size": 1955
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_03.sbactorpack": {
+   "sha256": "b8cc56a947c844d8ed478a0d55aba6773fd1a45f45607ab1de2571ece6bd448f",
+   "size": 1954
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_04.sbactorpack": {
+   "sha256": "8b8b266cce8cc8f179cef0d1ab38e9d4dbe95c4de9f4c8ca9642d694ec0808be",
+   "size": 1958
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_05.sbactorpack": {
+   "sha256": "96dd75d601ce19b0b10471b54ced8f6047191298ee1b1dcc812080531e16b719",
+   "size": 1955
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_06.sbactorpack": {
+   "sha256": "25f82bfce06686bb71386d9720ff64a3576d23ec88896837d4cd4089ba596fdb",
+   "size": 1960
+  },
+  "overlay/Actor/Pack/OnlineHorse_GameRomHorseSaddle_10.sbactorpack": {
+   "sha256": "a3e233b8a5eaa72ae4f499aabd2ac154a85879605370487a72a9a8f6b2989660",
+   "size": 1955
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane.sbactorpack": {
+   "sha256": "b94976ea810ff2e4ce692cfe96e000971a775c9e76afb621197e3c07a0856423",
+   "size": 6419
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_00L.sbactorpack": {
+   "sha256": "524bb57e79179a42c2cfefed2ff66c01e7173e464f5e3487c09c419f4a115425",
+   "size": 6532
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_00L_Reduction.sbactorpack": {
+   "sha256": "355a646d284386df218b81bd10bd8b9324702506e8ba4a7dd87ed193dd16cf1f",
+   "size": 6617
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_01.sbactorpack": {
+   "sha256": "98dc27696cf32e5c77d58aa005ff588fcdb4e482e039b4e6b5e8e63b0ac84953",
+   "size": 6439
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_01_Reduction.sbactorpack": {
+   "sha256": "4a072dbfe23ab902ac9343454f22241eabbc46cd53c71724134806396c55591d",
+   "size": 6558
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_02.sbactorpack": {
+   "sha256": "5aaf92c4eda4a1efcb73f8c9eb1156c223ed8e3ef4083cad969849a84f5400b4",
+   "size": 6532
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_03.sbactorpack": {
+   "sha256": "b44180a4dd192d58d6a3322f6e94de73381511e17648cc5040a1486847dbc730",
+   "size": 6508
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_04.sbactorpack": {
+   "sha256": "53156bfc6611368e66834073cd8428bf91052c6fc4f25cb87dfd0ded6f072901",
+   "size": 6571
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_05.sbactorpack": {
+   "sha256": "8481f14442b563c69e350b5373f2a5404eef16f7482f9e62917d96b7fbaecc68",
+   "size": 6564
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_06.sbactorpack": {
+   "sha256": "621afb9d5c59df610d06c067450eec8e49e1588e188bd7afb28cc5096ad50621",
+   "size": 6584
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_07.sbactorpack": {
+   "sha256": "f45771f2445859e1d480aa6e5a8d90b5b5b8056b58b2c87fbf7c0b02b4233b37",
+   "size": 6577
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_08.sbactorpack": {
+   "sha256": "5f9c2df3969f686864d0231004e00ecac15627246cc821632ffbf050f4c41d5c",
+   "size": 6618
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_09.sbactorpack": {
+   "sha256": "09191906822d2e0cfbc3d8ad1d10cc53e82d0c49b6563d842dcecf8b1bdb7feb",
+   "size": 6591
+  },
+  "overlay/Actor/Pack/OnlineHorse_Horse_Link_Mane_Reduction.sbactorpack": {
+   "sha256": "e9dc87b7daf24895d5e75685468354ac9b8224cf73210a6c8a230843d7d8ea69",
+   "size": 6552
+  },
+  "overlay/System/Resource/ResourceSizeTable.product.srsizetable": {
+   "sha256": "63fadbbb0f087021c1bc273460342136fc19a099eed3f7fa21cf5ed7dbedddfd",
+   "size": 470771
+  },
+  "overlay/horse.txt": {
+   "sha256": "37c6a9cd060bcf8d5dcacca48449dfc5a9df1b3b2a69cfa855ba88d27cbac143",
+   "size": 3146
+  }
+ },
+ "key": "nethorse",
+ "note": "generated by tools/sorabuild/optin.py entries nethorse --data <a build with the step>; do not edit by hand (--check)"
+}

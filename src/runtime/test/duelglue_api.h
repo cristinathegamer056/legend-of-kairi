@@ -18,6 +18,7 @@ typedef struct {
     uint16_t my_pm, his_pm;
 } DgView;
 enum { DGB_GUARD, DGB_REFLECT, DGB_INV, DGB_RCINV, DGB_ADODGE, DGB_LIMIT, DGB_N };  // the block reasons du_take_hit reads
+enum { DGT_MELTY, DGT_UDP_REL, DGT_UDP_RAW };  // (s309) dg transport: a Melty room / keyed UDP + its reliable layer / UDP without it
 typedef struct {
     const char *name;
     void (*reset)(uint8_t me);                    // a fresh game: duel 1, our player id, Sora at 0 0 0 facing +z, life 40 / 48
@@ -42,5 +43,16 @@ typedef struct {
     void (*tx_clear)(void);
     const char *(*log)(void);
     void (*log_clear)(void);
+    // (s309 duel UDP)
+    void (*transport)(int t);                     // DGT_* (after reset: reset = DGT_MELTY)
+    void (*tick)(uint64_t now);                   // net_duel_tick: the UDP resends that are due
+    int (*resent)(void);                          // NETD.st.resent
+    void (*peer_addr)(int k, uint32_t ip, uint16_t port);  // slot k's address moves (UDP: nudp_slot_follow), same slot
+    void (*own_horse)(float m);                   // the nearest GameRomHorse the actor walk finds (flat m, -1 none)
+    int (*horse_scans)(void);                     // how often the walk ran
+    void (*peer_snap)(int k, uint16_t flags, int hp_pct, uint64_t at);  // slot k's newest SNAP (flags, HP %, arrival time)
+    bool (*live_line)(const char *ln);            // (s310) du_live_line ("duel diag")
+    void (*face)(float yaw);                      // (s310) Sora's facing S.face (0 = +z)
+    void (*botw_action)(uint32_t code);           // (s311) BotW's chosen Action target's AttActionCode (0 = none; Check = Examine)
 } DgGame;
 extern const DgGame DGA, DGB;

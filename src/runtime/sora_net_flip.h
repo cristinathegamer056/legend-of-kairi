@@ -12,7 +12,7 @@
 static bool g_net_flip_said;  // the line went out (once per DLL copy: a hot reload says it again in the next room frame)
 
 static void net_flip_frame(void) {
-    if (g_net_flip_said || !NET.on || !NET.melty || !sora_melty_connected()) return;
+    if (g_net_flip_said || !NET.on || !net_room_up()) return;  // (s292: a UDP room says it too)
     g_net_flip_said = true;
     char objs[200];
     if (!g_net_objs) snprintf(objs, sizeof objs, "0");

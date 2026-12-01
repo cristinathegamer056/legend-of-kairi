@@ -75,12 +75,14 @@ window.Feel = (function () {
     list[i].focus();
   }
   function goBack() {
-    const b = vis($("b-back")) ? $("b-back") : vis($("b-cback")) ? $("b-cback") : null;
+    const b = vis($("b-back")) ? $("b-back") : vis($("b-cback")) ? $("b-cback") : vis($("b-fback")) ? $("b-fback") : null;   // (s292 b-fback)
     if (b) b.click();
   }
   document.addEventListener("keydown", (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented) return;
     const k = e.key;
+    // (s292) typing in the Invite friends box: the arrows move the text cursor, only Escape still means Back
+    if (e.target && e.target.matches && e.target.matches("input, textarea") && k !== "Escape") return;
     if (view === "setup" && (k === "ArrowDown" || k === "ArrowUp")) { usedKeys = true; e.preventDefault(); nav(k === "ArrowDown" ? 1 : -1); }
     else if (view !== "setup" && (k === "ArrowRight" || k === "ArrowLeft")) { usedKeys = true; e.preventDefault(); nav(k === "ArrowRight" ? 1 : -1); }
     else if (k === "Escape") { usedKeys = true; goBack(); }
@@ -201,7 +203,7 @@ window.Feel = (function () {
     "There is a skateboard waiting in front of every Great Plateau shrine.",
     "The Keyblade can chop down trees.",
     "Use Stasis on an object, hit it with the Keyblade, and watch it fly.",
-    "Up to four friends can play together. Everybody needs the very same Legend of Kairi release.",
+    "Up to four players can play together. Everybody needs the very same Legend of Kairi release.",
     "Next time, 'Update Legend of Kairi.bat' fetches new releases for you.",
     "Something broken? 'Make bug report.bat' packs up what tvllerr needs to fix it.",
     // (s185, user) more of the cool things the mod does

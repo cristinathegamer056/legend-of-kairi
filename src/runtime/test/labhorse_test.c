@@ -31,6 +31,11 @@ static void parse_tests(void) {
     CHECK(lh_parse("labhorse here 3", n, &a) == LH_BAD);
     CHECK(lh_parse("labhorse off", n, &a) == LH_OFF);
     CHECK(lh_parse("labhorse diag", n, &a) == LH_DIAG);
+    CHECK(lh_parse("labhorse ride", n, &a) == LH_RIDE && !strcmp(LH_CMD_TXT[LH_RIDE], "ride"));  // (s309 mount)
+    CHECK(lh_parse("labhorse   ride  ", n, &a) == LH_RIDE);
+    CHECK(lh_parse("labhorse ride 2", n, &a) == LH_BAD);
+    CHECK(lh_parse("labhorse rides", n, &a) == LH_BAD);
+    CHECK(!strcmp(LH_CMD_TXT[LH_BAD], "bad") && sizeof LH_CMD_TXT / sizeof *LH_CMD_TXT == LH_BAD + 1);
     CHECK(lh_parse("labhorse near", n, &a) == LH_NEAR && a == LH_NEAR_M);
     CHECK(lh_parse("labhorse near 400", n, &a) == LH_NEAR && a == 400);
     CHECK(lh_parse("labhorse near 0", n, &a) == LH_BAD);
@@ -114,7 +119,122 @@ static void wait_tests(void) {
     CHECK(lh_wait(-1, LH_SLOW_MS - 1, false) == LHW_WAIT);
 }
 
+// (s309 mount) the `labhorse ride` steps: the first try puts, settles, opens the pad, holds A; a mount ends it; tries run out
+static LrAct step_n(LhRide *r, uint64_t *t, int n, bool riding, bool idle, float d, int *puts, int *opens) {
+    LrAct last = LRA_NONE;
+    for (int i = 0; i < n; i++) {
+        LrAct a = lh_ride_step(r, (*t)++, riding, idle, d);
+        if (a == LRA_PUT) (*puts)++;
+        if (a == LRA_OPEN) (*opens)++;
+        if (a != LRA_NONE) last = a;
+    }
+    return last;
+}
+static void ride_tests(void) {
+    LhRide r;
+    uint64_t t = 1000;
+    int puts = 0, opens = 0;
+    memset(&r, 0, sizeof r);
+    CHECK(lh_ride_step(&r, t, false, true, 1.7f) == LRA_NONE && !lh_ride_a(&r, t));  // (off: nothing)
+    // try 1: put at once, A only after the settle + LH_RIDE_A_AT, for LH_RIDE_A_LEN presents
+    lh_ride_begin(&r, t);
+    CHECK(lh_ride_step(&r, t++, false, true, 1.7f) == LRA_PUT && r.ph == LR_SETTLE);
+    CHECK(step_n(&r, &t, LH_RIDE_SETTLE - 1, false, true, 1.7f, &puts, &opens) == LRA_NONE && opens == 0);
+    CHECK(lh_ride_step(&r, t, false, true, 1.7f) == LRA_OPEN && r.tries == 1);
+    uint64_t open_at = t;
+    CHECK(!lh_ride_a(&r, open_at) && !lh_ride_a(&r, open_at + LH_RIDE_A_AT - 1));
+    CHECK(lh_ride_a(&r, open_at + LH_RIDE_A_AT) && lh_ride_a(&r, open_at + LH_RIDE_A_AT + LH_RIDE_A_LEN - 1));
+    CHECK(!lh_ride_a(&r, open_at + LH_RIDE_A_AT + LH_RIDE_A_LEN));
+    t++;
+    // a mount during the watch ends it, A off
+    CHECK(step_n(&r, &t, 5, false, true, 1.7f, &puts, &opens) == LRA_NONE);
+    CHECK(lh_ride_step(&r, t, true, false, 1.7f) == LRA_RODE && r.ph == LR_OFF && !lh_ride_a(&r, open_at + LH_RIDE_A_AT));
+    CHECK(lh_ride_step(&r, t + 1, true, false, 1.7f) == LRA_NONE);  // (said once)
+    // no mount: next tries put again only when the horse walked off (> LH_RIDE_REPUT_M), then gives up after LH_RIDE_TRIES
+    t = 5000, puts = opens = 0;
+    lh_ride_begin(&r, t);
+    LrAct last = step_n(&r, &t, LH_RIDE_MAX, false, true, 1.7f, &puts, &opens);
+    CHECK(last == LRA_GAVE_UP && r.ph == LR_OFF && opens == LH_RIDE_TRIES && puts == 1 && r.tries == LH_RIDE_TRIES);
+    CHECK((LH_RIDE_SETTLE + LH_RIDE_WATCH + 2) * LH_RIDE_TRIES < LH_RIDE_MAX);  // (the tries fit in the cap)
+    t = 9000, puts = opens = 0;
+    lh_ride_begin(&r, t);
+    last = step_n(&r, &t, LH_RIDE_MAX, false, true, 6.0f, &puts, &opens);
+    CHECK(last == LRA_GAVE_UP && opens == LH_RIDE_TRIES && puts == LH_RIDE_TRIES);
+    // Sora busy: waits, then refuses after LH_RIDE_IDLE_MAX; busy at the end of the settle = back to waiting, no A
+    t = 20000, puts = opens = 0;
+    lh_ride_begin(&r, t);
+    CHECK(step_n(&r, &t, LH_RIDE_IDLE_MAX, false, false, 1.7f, &puts, &opens) == LRA_NONE && r.ph == LR_START);
+    CHECK(lh_ride_step(&r, t, false, false, 1.7f) == LRA_NOT_IDLE && r.ph == LR_OFF);
+    t = 30000, puts = opens = 0;
+    lh_ride_begin(&r, t);
+    CHECK(lh_ride_step(&r, t++, false, true, 1.7f) == LRA_PUT);
+    step_n(&r, &t, LH_RIDE_SETTLE - 1, false, true, 1.7f, &puts, &opens);
+    CHECK(lh_ride_step(&r, t++, false, false, 1.7f) == LRA_NONE && r.ph == LR_START && r.tries == 0 && opens == 0);
+    CHECK(lh_ride_step(&r, t++, false, true, 1.7f) == LRA_PUT && r.ph == LR_SETTLE);  // (still before the first A: put again)
+    // the horse gone (or never there) = stop; NaN distance = gone
+    lh_ride_begin(&r, t);
+    CHECK(lh_ride_step(&r, t, false, true, -1) == LRA_NO_HORSE && r.ph == LR_OFF);
+    lh_ride_begin(&r, t);
+    CHECK(lh_ride_step(&r, t, false, true, NAN) == LRA_NO_HORSE);
+    // the whole-command cap, even while waiting for idle with a long IDLE_MAX path restarted by settles
+    t = 40000;
+    lh_ride_begin(&r, t);
+    CHECK(lh_ride_step(&r, t + LH_RIDE_MAX, false, true, 1.7f) == LRA_GAVE_UP);
+    lh_ride_stop(&r);
+    CHECK(r.ph == LR_OFF && !lh_ride_a(&r, 0));
+}
+
+// (s310 nits 4) the unfocused copy's injected A, against the exe's input_inject_buttons (a call replaces the old; at the next poll
+// until = that present + frames; A while present < until). World frames (ticks) every `every` presents stop at pause_at (a menu
+// opened: lh_ride_tick does not run). old = the s309 glue: LH_RIDE_A_LEN once at the A start. -> presents with A at / after
+// pause_at; *gaps = presents without A between the first and the last A; *total = presents with A
+static int inj_sim(bool old, int every, uint64_t pause_at, int *gaps, int *total) {
+    LhRide r;
+    uint64_t t = 50000;
+    lh_ride_begin(&r, t);
+    lh_ride_step(&r, t, false, true, 1.7f);
+    while (lh_ride_step(&r, ++t, false, true, 1.7f) != LRA_OPEN) {}
+    uint64_t open = t, until = 0, first = 0, last = 0;
+    int frames = 0, after = 0, n = 0;
+    bool done = false;
+    pause_at += open;
+    for (uint64_t p = open; p < open + LH_RIDE_WATCH; p++) {
+        if (frames > 0) until = p + (uint64_t)frames, frames = 0;  // (the poll of present p)
+        if (p < until) {
+            n++, last = p;
+            if (!first) first = p;
+            if (p >= pause_at) after++;
+        }
+        if (p >= pause_at || (p - open) % (uint64_t)every) continue;  // (no world frame this present)
+        if (old) {
+            if (!done && lh_ride_a(&r, p)) frames = LH_RIDE_A_LEN, until = 0, done = true;
+        } else {
+            int k = lh_inj_slice(&r, p);
+            if (k > 0) frames = k, until = 0;
+        }
+    }
+    *total = n, *gaps = first ? (int)(last - first + 1) - n : 0;
+    return after;
+}
+static void inj_tests(void) {
+    LhRide r;
+    memset(&r, 0, sizeof r);
+    CHECK(lh_inj_slice(&r, 0) == 0);  // (off)
+    r.ph = LR_WATCH, r.a_from = 100, r.a_until = 100 + LH_RIDE_A_LEN;
+    CHECK(lh_inj_slice(&r, 99) == 0 && lh_inj_slice(&r, 100) == LH_INJ_SLICE && lh_inj_slice(&r, r.a_until - 1) == 1 && lh_inj_slice(&r, r.a_until) == 0);
+    int gaps, total;
+    for (int every = 1; every <= LH_INJ_SLICE; every++) {  // (no menu: one unbroken A, as long as before)
+        CHECK(inj_sim(false, every, 1000, &gaps, &total) == 0 && gaps == 0 && total >= LH_RIDE_A_LEN - (every - 1) && total <= LH_RIDE_A_LEN);  // (a later first world frame starts it later)
+    }
+    // a menu opens 2 presents into the A: the s309 one-shot kept A for 9 more presents (a menu "confirm"); now at most LH_INJ_SLICE
+    CHECK(inj_sim(true, 1, LH_RIDE_A_AT + 3, &gaps, &total) == LH_RIDE_A_LEN - 2);
+    for (int every = 1; every <= LH_INJ_SLICE; every++)
+        for (uint64_t at = LH_RIDE_A_AT; at <= LH_RIDE_A_AT + LH_RIDE_A_LEN; at++) CHECK(inj_sim(false, every, at, &gaps, &total) <= LH_INJ_SLICE);
+}
+
 int main(void) {
+    inj_tests();
+    ride_tests();
     parse_tests();
     name_tests();
     side_tests();

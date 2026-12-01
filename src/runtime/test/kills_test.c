@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include "sora_net_proto.h"
 #include "sora_net_kills.h"
+#include "sora_net_killworld.h"  // (s306: the core only, no NET_KILLS_GLUE)
+#include "sora_net_loot.h"       // (s306: lt_death_kind, the core only)
 
 static int fails, runs;
 #define CHECK(c) do { runs++; if (!(c)) { fails++; printf("  FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -754,6 +756,310 @@ static void test_ask_flood_and_caps(void) {
     ks_clear(L);
 }
 
+// ---- (s292) which Blood Moon clears the list: ks_moon_step ----
+static void test_moon_source(void) {
+    KsMoon m;
+    KsMoonEv ev;
+    // killsroommoon 0 = the s197 rule exactly: the first count adopted (no clear), a rise clears, a drop (another save) adopted, -1 nothing
+    memset(&m, 0, sizeof m);
+    CHECK(ks_moon_step(&m, -1, 5, false, &ev) == 0 && !m.known);
+    CHECK(ks_moon_step(&m, 3, 5, false, &ev) == KSM_ADOPT && ev.first && ev.src == KSM_GAME && m.cnt == 3);
+    CHECK(ks_moon_step(&m, 3, 9, false, &ev) == 0);  // (the room's count is not looked at)
+    CHECK(ks_moon_step(&m, 4, 9, false, &ev) == KSM_CLEAR && ev.src == KSM_GAME && ev.cfrom == 3 && ev.cto == 4 && m.cnt == 4);
+    CHECK(ks_moon_step(&m, 2, 9, false, &ev) == 0 && m.cnt == 2);  // (a drop: adopted, no clear)
+    CHECK(ks_moon_step(&m, -1, 9, false, &ev) == 0 && m.cnt == 2);
+    CHECK(ks_moon_step(&m, 3, 9, false, &ev) == KSM_CLEAR);
+    // killsroommoon 1, a game outside a room / the leader (room -1): the same as 0
+    memset(&m, 0, sizeof m);
+    CHECK(ks_moon_step(&m, 7, -1, true, &ev) == KSM_ADOPT && ev.src == KSM_GAME);
+    CHECK(ks_moon_step(&m, 8, -1, true, &ev) == KSM_CLEAR && ev.src == KSM_GAME);
+    // a guest: the room's count known -> the source changes without a clear (a join)
+    CHECK(ks_moon_step(&m, 8, 20, true, &ev) == KSM_ADOPT && !ev.first && ev.src == KSM_ROOM && m.src == KSM_ROOM && m.cnt == 20);
+    // room s292b: the guest's game plays its OWN Blood Moon (8 -> 9), the room's count stays: the list is KEPT
+    CHECK(ks_moon_step(&m, 9, 20, true, &ev) == KSM_KEEP && ev.gfrom == 8 && ev.gto == 9 && m.cnt == 20);
+    CHECK(ks_moon_step(&m, 9, 20, true, &ev) == 0);
+    // the leader's Blood Moon: the room's count 20 -> 21 clears; then this game plays the owed one (9 -> 10): nothing more (OWED)
+    CHECK(ks_moon_step(&m, 9, 21, true, &ev) == KSM_CLEAR && ev.src == KSM_ROOM && ev.cfrom == 20 && ev.cto == 21 && m.owe);
+    CHECK(ks_moon_step(&m, 10, 21, true, &ev) == KSM_OWED && !m.owe);
+    // a second play of its own after that = KEEP again
+    CHECK(ks_moon_step(&m, 11, 21, true, &ev) == KSM_KEEP);
+    // both in one read: one clear, nothing owed after
+    CHECK(ks_moon_step(&m, 12, 22, true, &ev) == KSM_CLEAR && !m.owe);
+    CHECK(ks_moon_step(&m, 13, 22, true, &ev) == KSM_KEEP);
+    // the room's u8 count wraps: 255 -> 0 is a Blood Moon too
+    CHECK(ks_moon_step(&m, 13, 255, true, &ev) == KSM_CLEAR && ks_moon_step(&m, 13, 0, true, &ev) == KSM_CLEAR && ev.cfrom == 255 && ev.cto == 0);
+    // not known for a read (-1: a room hiccup) = back to this game's count, adopted without a clear; then the room's again, adopted
+    CHECK(ks_moon_step(&m, 13, -1, true, &ev) == KSM_ADOPT && ev.src == KSM_GAME && m.cnt == 13);
+    CHECK(ks_moon_step(&m, 13, 0, true, &ev) == KSM_ADOPT && ev.src == KSM_ROOM && m.cnt == 0);
+    // the key goes off while a guest: this game's count again, adopted; its next rise clears
+    CHECK(ks_moon_step(&m, 13, 0, false, &ev) == KSM_ADOPT && ev.src == KSM_GAME);
+    CHECK(ks_moon_step(&m, 14, 0, false, &ev) == KSM_CLEAR);
+    CHECK(ks_moon_step(&m, 15, 0, false, NULL) == KSM_CLEAR);  // (no ev: fine)
+}
+
+// ---- (s292) the "(again: it was still alive)" line: once per enemy per KS_AGAIN_LOG_MS ----
+static void test_again_rate(void) {
+    static KsAgain a;
+    memset(&a, 0, sizeof a);
+    uint32_t q = 99;
+    uint64_t T = 1000000;
+    CHECK(ks_again_ok(&a, 0xaaaa, T, &q) && q == 0);
+    for (int i = 1; i <= 9; i++) CHECK(!ks_again_ok(&a, 0xaaaa, T + (uint64_t)i * 3000, &q));  // (every 3 s for 27 s: quiet)
+    CHECK(ks_again_ok(&a, 0xbbbb, T + 5000, &q) && q == 0);  // (another enemy: its own line)
+    CHECK(ks_again_ok(&a, 0xaaaa, T + KS_AGAIN_LOG_MS, &q) && q == 9);  // (30 s on: logged, with the 9 not logged)
+    CHECK(!ks_again_ok(&a, 0xaaaa, T + KS_AGAIN_LOG_MS + 1, &q));
+    CHECK(ks_again_ok(&a, 0xaaaa, T + 2 * KS_AGAIN_LOG_MS, &q) && q == 1);
+    // more enemies than slots: the oldest line's slot goes (that one logs again at once: the safe side)
+    for (uint32_t h = 1; h <= KS_AGAIN_N + 4; h++) CHECK(ks_again_ok(&a, 0x10000 + h, T + 100000 + h, &q));
+    CHECK(ks_again_ok(&a, 0x10001, T + 100100, &q));  // (its slot was taken by a later one)
+    CHECK(!ks_again_ok(&a, 0x10000 + KS_AGAIN_N + 4, T + 100200, &q));  // (the newest stays quiet)
+}
+
+// ---- (s306 killworld) the core: sora_net_killworld.h ----
+static void test_kw_core(void) {
+    static KwTab T;
+    static EdcTab E;
+    memset(&T, 0, sizeof T), memset(&E, 0, sizeof E);
+    // the decision: key off / nobody to send to / no owner / we own / our hit in it = KW_OWN (as before)
+    CHECK(kw_judge(false, true, 7, 5, false, false) == KW_OWN && kw_judge(false, true, 7, 5, false, true) == KW_OWN);
+    CHECK(kw_judge(true, false, 7, 5, false, false) == KW_OWN && kw_judge(true, true, -1, 5, false, false) == KW_OWN);
+    CHECK(kw_judge(true, true, 5, 5, false, false) == KW_OWN && kw_judge(true, true, 7, 5, true, false) == KW_OWN && kw_judge(true, true, 7, 5, true, true) == KW_OWN);
+    CHECK(kw_judge(true, true, 7, 5, false, false) == KW_WAIT && kw_judge(true, true, 7, 5, false, true) == KW_HIS);
+    // the ledger: a pending hit of ours or a carried credit on that actor (and that hid) = ours; another actor / hid, or all ridden = not
+    CHECK(!kw_ours(&E, 0xA0, 0x11));
+    CHECK(edc_note(&E, 0xA0, 0x11, 5, 15, 0, 1000));
+    CHECK(kw_ours(&E, 0xA0, 0x11) && !kw_ours(&E, 0xA1, 0x11) && !kw_ours(&E, 0xA0, 0x12) && kw_ours(&E, 0xA0, 0) && !kw_ours(&E, 0, 0x11));
+    CHECK(edc_capture(&E, 0xA0, 0x11, 5, 1010) == 5 && !kw_ours(&E, 0xA0, 0x11));  // (it rode: the next drop is not ours)
+    int n = 0, f54 = 0, f40 = 0;
+    CHECK(edc_note(&E, 0xA2, 0x13, 4, 15, 0, 2000) && edc_yield(&E, 0x13, 2001, &n, &f54, &f40) && n == 4 && kw_ours(&E, 0xA2, 0x13));  // (carried)
+    // heard: a friend's kill, recent for KW_HEARD_MS, his id + 1
+    CHECK(kw_heard_recent(&T, 0x11, 5000) == 0);
+    kw_heard_note(&T, 0x11, 7, 5000);
+    CHECK(kw_heard_recent(&T, 0x11, 5000) == 8 && kw_heard_recent(&T, 0x11, 5000 + KW_HEARD_MS) == 8 && kw_heard_recent(&T, 0x11, 5001 + KW_HEARD_MS) == 0);
+    CHECK(kw_heard_recent(&T, 0x12, 5000) == 0 && kw_heard_recent(&T, 0, 5000) == 0);
+    kw_heard_note(&T, 0, 7, 5000);  // (hid 0: nothing)
+    for (uint32_t h = 1; h <= KW_HEARD_N; h++) kw_heard_note(&T, 0x1000 + h, 3, 6000);  // (a ring: the oldest goes)
+    CHECK(kw_heard_recent(&T, 0x11, 6000) == 0 && kw_heard_recent(&T, 0x1000 + KW_HEARD_N, 6000) == 4);
+    // hold / resolve / due / take_any
+    CHECK(kw_hold(&T, 0, "x", 7, 15, 0, 100) == 0);
+    CHECK(kw_hold(&T, 0x21, "Enemy_Bokoblin_Junior", 7, 18, 1, 100) == 1 && kw_hold(&T, 0x21, "again", 7, 15, 0, 150) == 2 && T.np == 1);
+    CHECK(!strcmp(T.p[0].name, "Enemy_Bokoblin_Junior") && T.p[0].f54 == 18 && T.p[0].f40 == 1 && T.p[0].owner == 7 && T.p[0].t == 100);
+    KwPend p;
+    CHECK(kw_due(&T, 100 + KW_WAIT_MS - 1, KW_WAIT_MS, &p) == 0 && T.np == 1);
+    CHECK(kw_due(&T, 100 + KW_WAIT_MS, KW_WAIT_MS, &p) == 1 && p.hid == 0x21 && T.np == 0);
+    CHECK(kw_hold(&T, 0x22, "a", 7, 15, 0, 200) == 1 && kw_hold(&T, 0x23, "b", 9, 15, 0, 200) == 1);
+    CHECK(kw_holds(&T, 0x22) && kw_holds(&T, 0x23) && !kw_holds(&T, 0x99) && !kw_holds(&T, 0));  // (s309 kwloot)
+    CHECK(kw_resolve(&T, 0x99, &p) == 0 && kw_resolve(&T, 0x22, &p) == 1 && p.hid == 0x22 && T.np == 1 && kw_resolve(&T, 0x22, NULL) == 0);
+    CHECK(!kw_holds(&T, 0x22) && kw_holds(&T, 0x23));  // (resolved: no longer held)
+    T.p[0].credited = true;  // (a list clear credited it: due at once)
+    CHECK(!kw_holds(&T, 0x23));  // (credited at a list clear = ours already: no verdict to wait for)
+    CHECK(kw_due(&T, 201, KW_WAIT_MS, &p) == 1 && p.hid == 0x23 && p.credited);
+    CHECK(kw_due(&T, 0, KW_WAIT_MS, &p) == 0 && kw_take_any(&T, &p) == 0);
+    for (uint32_t h = 1; h <= KW_MAX; h++) CHECK(kw_hold(&T, 0x3000 + h, "n", 7, 15, 0, 300) == 1);
+    CHECK(kw_hold(&T, 0x4000, "full", 7, 15, 0, 300) == 0 && T.np == KW_MAX);  // (full: the caller credits it at once)
+    int got = 0;
+    while (kw_take_any(&T, &p)) got++;
+    CHECK(got == KW_MAX && T.np == 0);
+    CHECK(kw_due(&T, 50, KW_WAIT_MS, &p) == 0);
+    CHECK(kw_hold(&T, 0x5000, "clock", 7, 15, 0, 1000) == 1 && kw_due(&T, 999, KW_WAIT_MS, &p) == 1);  // (a clock that went back: due, never stuck)
+    CHECK(kw_wait_clamp(0) == KW_WAIT_MIN && kw_wait_clamp(100000) == KW_WAIT_MAX && kw_wait_clamp(1500) == 1500);
+    // a long name is cut, never overrun
+    char longn[80];
+    memset(longn, 'E', sizeof longn - 1), longn[sizeof longn - 1] = 0;
+    CHECK(kw_hold(&T, 0x6000, longn, 7, 15, 0, 1) == 1 && strlen(T.p[0].name) == sizeof T.p[0].name - 1);
+}
+
+// ---- (s306 killworld) a TWO-GAME exchange of one enemy's death: the real core (kw_*, edc_*, ks_*) + the loot rule (sora_net_loot.h
+// lt_death_kind + the tie rule: of two "own" deaths the lower player id keeps its drops). A model of the glue's order of things:
+//   a game's world effect takes the last HP -> its pump judges (kw_judge) -> own: credit (Melty beat) + kill packet; held: non-kill
+//   packet; his: nothing. A kill packet arriving: loot peek, heard (resolves a held one), the list (EDMG), and a kill ride: an enemy alive
+//   there dies (its capture is all echo: no own credit). Each tick: held kills whose wait is over are credited + sent (kill only).
+//   The loot look sees the death LT_SCAN_MS after it (lt_death_kind with the list / peek as they are then).
+typedef struct {
+    uint8_t me; int owner;    // its esync view of the enemy's owner (-1 none)
+    EdcTab edc; KwTab kw; KsList L;
+    bool dead; uint64_t died; bool looked; int kind, helds;  // (helds: s309 kwloot, looks that found the death HELD)
+    uint64_t peek;            // a friend's kill packet came (0 = none)
+    int beats, kills_sent;
+} KwG;
+typedef struct { int to; bool kill; uint64_t at; } KwMsg;
+static KwG g_kw[2];
+static bool g_kwloot;  // (s309 kwloot) the loot look defers a death whose kill killworld holds (lt_death_kind_kw + lt_held_settle)
+static uint64_t g_kw_nolook0, g_kw_nolook1;  // (s309 review 1) no loot look in [0, 1) (a pause menu / a load: the pump runs, the look does not)
+static KwMsg g_kwq[64];
+static int g_nkwq;
+static void kwg_send(int from, bool kill, uint64_t now, uint64_t lat) {
+    if (g_nkwq < 64) g_kwq[g_nkwq].to = 1 - from, g_kwq[g_nkwq].kill = kill, g_kwq[g_nkwq++].at = now + lat;
+    g_kw[from].kills_sent += kill;
+}
+#define KWH 0xa9c0055bu
+#define KWA 0x7000ull
+static void kwg_credit(int g, uint64_t now, uint64_t lat) {
+    g_kw[g].beats++;
+    ks_add(&g_kw[g].L, KWH, KSRC_OWN, now, (int64_t)now);
+    kwg_send(g, true, now, lat);
+}
+// game g's own damage call takes the last HP (ours = a Sora hit of ours rode in it)
+static void kwg_kill_here(int g, bool ours, bool on, uint64_t now, uint64_t lat) {
+    KwG *G = &g_kw[g];
+    if (G->dead) return;
+    if (ours) edc_note(&G->edc, KWA, KWH, 3, 15, 0, now);
+    G->dead = true, G->died = now;
+    bool o = kw_ours(&G->edc, KWA, KWH);
+    int j = kw_judge(on, true, G->owner, G->me, o, kw_heard_recent(&G->kw, KWH, now) != 0);
+    (void)edc_capture(&G->edc, KWA, KWH, 3, now);
+    if (j == KW_OWN) kwg_credit(g, now, lat);
+    else {
+        if (j == KW_WAIT) CHECK(kw_hold(&G->kw, KWH, "Enemy_Bokoblin_Junior", G->owner, 15, 0, now) == 1);
+        kwg_send(g, false, now, lat);
+    }
+}
+static void kwg_recv(int g, bool kill, uint64_t now) {
+    KwG *G = &g_kw[g];
+    if (!kill) return;  // (a non-kill hit never kills there: capped at life - 1)
+    G->peek = now;
+    kw_heard_note(&G->kw, KWH, g_kw[1 - g].me, now);
+    (void)kw_resolve(&G->kw, KWH, NULL);
+    ks_add(&G->L, KWH, KSRC_EDMG, now, (int64_t)now);
+    if (!G->dead) G->dead = true, G->died = now;  // (the kill rides: it dies, all echo = no capture, no own credit)
+}
+static void kwg_tick(int g, bool on, uint64_t now, uint64_t lat, uint32_t wait) {
+    KwG *G = &g_kw[g];
+    KwPend p;
+    while (on ? kw_due(&G->kw, now, wait, &p) : kw_take_any(&G->kw, &p)) {
+        if (!p.credited) G->beats++, ks_add(&G->L, KWH, KSRC_OWN, now, (int64_t)now);
+        kwg_send(g, true, now, lat);
+    }
+    if (G->dead && (!G->looked || G->kind == LTD_HELD) && now >= G->died + 150 && !(now >= g_kw_nolook0 && now < g_kw_nolook1)) {  // (LT_SCAN_MS: the loot look; a HELD one each look after)
+        int ki = ks_find(&G->L, KWH), list = ki < 0 ? 0 : G->L.src[ki] == KSRC_OWN ? 1 : 2;
+        int kind = lt_death_kind(KWH, now, G->peek, list, ki >= 0, ki >= 0 ? G->L.kt[ki] : 0);
+        if (G->looked && G->kind == LTD_HELD) kind = lt_held_verdict(kind);  // (lt_held_settle's verdict)
+        G->looked = true, G->kind = g_kwloot ? lt_death_kind_kw(kw_holds(&G->kw, KWH), KWH, kind) : kind;
+        G->helds += G->kind == LTD_HELD;
+    }
+}
+// one run. eff: 1 = only game 0's world has the effect, 2 = only game 1's, 3 = both (game 1 skew ms later). own0 / own1 = each game's view
+// of the owner (player id, -1 none). hit = game h's own Sora hit is in its killing drop (-1 none). -> sets of drops kept (0 = zero-loot)
+typedef struct { int beats[2], sets, sent[2]; bool dead[2], keep[2]; int kind[2], helds[2]; } KwRes;  // (keep: whose drops stay, after the tie rule)
+static KwRes kw_run(bool on, int eff, int own0, int own1, int hit, uint64_t lat, uint64_t skew, uint32_t wait) {
+    memset(g_kw, 0, sizeof g_kw), g_nkwq = 0;
+    g_kw[0].me = 1, g_kw[1].me = 2, g_kw[0].owner = own0, g_kw[1].owner = own1;
+    for (uint64_t t = 0; t <= 20000; t += 10) {
+        uint64_t now = 100000 + t;
+        if (t == 1000 && (eff & 1)) kwg_kill_here(0, hit == 0, on, now, lat);
+        if (t == 1000 + skew && (eff & 2)) kwg_kill_here(1, hit == 1, on, now, lat);
+        for (int i = 0; i < g_nkwq;)
+            if (g_kwq[i].at <= now) { KwMsg m = g_kwq[i]; g_kwq[i] = g_kwq[--g_nkwq]; kwg_recv(m.to, m.kill, now); }
+            else i++;
+        kwg_tick(0, on, now, lat, wait), kwg_tick(1, on, now, lat, wait);
+    }
+    KwRes r;
+    memset(&r, 0, sizeof r);
+    bool keep[2];
+    for (int g = 0; g < 2; g++)
+        r.beats[g] = g_kw[g].beats, r.sent[g] = g_kw[g].kills_sent, r.dead[g] = g_kw[g].dead, r.kind[g] = g_kw[g].kind, r.helds[g] = g_kw[g].helds,
+        keep[g] = g_kw[g].looked && g_kw[g].kind == LTD_OWN;
+    if (keep[0] && keep[1]) keep[1] = false;  // (the tie rule: player 1 is the lower id)
+    r.sets = keep[0] + keep[1], r.keep[0] = keep[0], r.keep[1] = keep[1];
+    return r;
+}
+static void test_kw_two_games(void) {
+    static const uint64_t lats[] = {20, 150, 600, 1500};
+    static const uint64_t skews[] = {0, 100, 400};
+    for (int li = 0; li < 4; li++)
+        for (int si = 0; si < 3; si++) {
+            uint64_t lat = lats[li], skew = skews[si] < lat ? skews[si] : lat;  // (a synced effect lands there at most one trip later)
+            // (d) key off, the s303 case: both games' world kills it, both credit (today: two beats), the tie rule leaves ONE set
+            KwRes r = kw_run(false, 3, 2, 2, -1, lat, skew, KW_WAIT_MS);
+            CHECK(r.dead[0] && r.dead[1] && r.sets == 1);
+            if (lat > skew) CHECK(r.beats[0] == 1 && r.beats[1] == 1);
+            // (a) key on, game 1 (player 2) owns it in both views, both worlds kill it: ONE credit, the owner's; one set; both dead
+            r = kw_run(true, 3, 2, 2, -1, lat, skew, KW_WAIT_MS);
+            CHECK(r.dead[0] && r.dead[1] && r.sets == 1 && r.beats[0] == 0 && r.beats[1] == 1 && r.sent[0] == 0 && r.sent[1] == 1);
+            // (a) mirrored: player 1 owns it
+            r = kw_run(true, 3, 1, 1, -1, lat, skew, KW_WAIT_MS);
+            CHECK(r.dead[0] && r.dead[1] && r.sets == 1 && r.beats[0] == 1 && r.beats[1] == 0);
+            // (b) key on, only the NON-owner's world had the effect (game 0, player 2 owns): it still dies there (the late kill), one credit
+            // (ours after the wait), one set, no zero-loot
+            r = kw_run(true, 1, 2, 2, -1, lat, 0, KW_WAIT_MS);
+            CHECK(r.dead[0] && r.dead[1] && r.sets == 1 && r.beats[0] == 1 && r.beats[1] == 0 && r.sent[0] == 1);
+            // (b') only the OWNER's world: his kill, ours dies by his packet, as before
+            r = kw_run(true, 2, 2, 2, -1, lat, 0, KW_WAIT_MS);
+            CHECK(r.dead[0] && r.dead[1] && r.sets == 1 && r.beats[0] == 0 && r.beats[1] == 1);
+            // (c) we own it (game 0 = player 1 in its view), its world only: our kill at once, as before
+            r = kw_run(true, 1, 1, 1, -1, lat, 0, KW_WAIT_MS);
+            CHECK(r.dead[1] && r.sets == 1 && r.beats[0] == 1 && r.beats[1] == 0 && r.sent[0] == 1);
+            // (d) no owner known anywhere (esync off): as before, both credit, one set
+            r = kw_run(true, 3, -1, -1, -1, lat, skew, KW_WAIT_MS);
+            CHECK(r.sets == 1 && (lat <= skew || (r.beats[0] == 1 && r.beats[1] == 1)));
+            // (e) the non-owner's own Sora hit is the last hit (game 0, player 2 owns; only game 0's world): our kill at once, as before
+            r = kw_run(true, 1, 2, 2, 0, lat, 0, KW_WAIT_MS);
+            CHECK(r.dead[1] && r.sets == 1 && r.beats[0] == 1 && r.beats[1] == 0);
+            // (e') both worlds, but game 0's drop held its Sora hit: game 0 credits at once, the owner too (both "own", as today), one set
+            r = kw_run(true, 3, 2, 2, 0, lat, skew, KW_WAIT_MS);
+            CHECK(r.sets == 1 && r.beats[1] == 1 && (lat <= skew || r.beats[0] == 1));
+            // the two views disagree (each thinks the OTHER owns it: a hand-over in flight): both hold, both time out = as before (two
+            // credits), still ONE set (never zero)
+            r = kw_run(true, 3, 2, 1, -1, lat, skew, KW_WAIT_MS);
+            CHECK(r.dead[0] && r.dead[1] && r.sets == 1 && r.beats[0] + r.beats[1] >= 1);
+            // ... each thinks it owns it: both credit at once = as before, one set
+            r = kw_run(true, 3, 1, 2, -1, lat, skew, KW_WAIT_MS);
+            CHECK(r.sets == 1 && (lat <= skew || (r.beats[0] == 1 && r.beats[1] == 1)));
+        }
+    // the trip is longer than the wait (GUESS boundary): the s303 case gives two credits again (as before), still one set
+    KwRes r = kw_run(true, 3, 2, 2, -1, 2600, 0, KW_WAIT_MS);
+    CHECK(r.sets == 1 && r.beats[0] == 1 && r.beats[1] == 1);
+    // ... and a longer killworldms covers it
+    r = kw_run(true, 3, 2, 2, -1, 2600, 0, 5000);
+    CHECK(r.sets == 1 && r.beats[0] == 0 && r.beats[1] == 1);
+}
+
+// (s309 kwloot) the loot look waits for killworld's verdict on a held kill. Game 0 = player 1 (the LOWER id: the tie rule's winner),
+// game 1 = player 2 owns the enemy. Without kwloot a slow packet lets game 0's look call the death its own and the tie rule keeps
+// game 0's drops (the NON-killer's: S309_HELPER_KILLCREDIT "gap left"); with it the drops are always the credited killer's.
+static void test_kw_loot_wait(void) {
+    static const uint64_t lats[] = {20, 150, 600, 1500};
+    int gap = 0;
+    for (int li = 0; li < 4; li++) {
+        uint64_t lat = lats[li];
+        for (int kl = 0; kl < 2; kl++) {
+            g_kwloot = kl != 0;
+            // held, then his packet (both worlds): his drops only, one set, one credit (his), whatever the trip
+            KwRes r = kw_run(true, 3, 2, 2, -1, lat, 0, KW_WAIT_MS);
+            CHECK(r.sets == 1 && r.beats[0] == 0 && r.beats[1] == 1);
+            if (g_kwloot) CHECK(r.keep[1] && !r.keep[0] && r.kind[0] == LTD_REMOTE && (lat <= 150 || r.helds[0] > 0));
+            else if (r.keep[0]) gap++;  // (today: the look came before his packet -> our drops kept = the gap)
+            // held, then time up (only our world had it): ours after all = our drops, one set, one credit (ours)
+            r = kw_run(true, 1, 2, 2, -1, lat, 0, KW_WAIT_MS);
+            CHECK(r.sets == 1 && r.beats[0] == 1 && r.beats[1] == 0 && r.keep[0] && !r.keep[1] && r.kind[0] == LTD_OWN);
+            if (g_kwloot) CHECK(r.helds[0] > 0);
+            // killworld 0: nothing held, the look is exactly as before (with or without kwloot)
+            KwRes a = kw_run(false, 3, 2, 2, -1, lat, 0, KW_WAIT_MS);
+            g_kwloot = !g_kwloot;
+            KwRes b = kw_run(false, 3, 2, 2, -1, lat, 0, KW_WAIT_MS);
+            g_kwloot = !g_kwloot;
+            CHECK(a.helds[0] == 0 && b.helds[0] == 0 && a.helds[1] == 0 && a.kind[0] == b.kind[0] && a.kind[1] == b.kind[1] && a.keep[0] == b.keep[0] &&
+                  a.keep[1] == b.keep[1] && a.beats[0] == b.beats[0] && a.beats[1] == b.beats[1] && a.sets == 1);
+            // the owner's own world only, his packet kills ours: never held here, his drops (as before)
+            r = kw_run(true, 2, 2, 2, -1, lat, 0, KW_WAIT_MS);
+            CHECK(r.sets == 1 && r.keep[1] && r.helds[0] == 0);
+            // we own it / our hit in the drop: our kill at once, never held (as before)
+            r = kw_run(true, 1, 1, 1, -1, lat, 0, KW_WAIT_MS);
+            CHECK(r.keep[0] && r.helds[0] == 0);
+            r = kw_run(true, 1, 2, 2, 0, lat, 0, KW_WAIT_MS);
+            CHECK(r.keep[0] && r.helds[0] == 0);
+        }
+    }
+    CHECK(gap > 0);  // (the model shows the gap without kwloot: the 600 / 1500 ms trips)
+    // (s309 review 1) held, time up, but the first look after the credit comes 6 s later (paused): still ours, one set (ours)
+    g_kwloot = true;
+    g_kw_nolook0 = 100000 + 1000 + 300, g_kw_nolook1 = 100000 + 1000 + KW_WAIT_MS + 6000;  // (held looks first, then none until 6 s after the credit)
+    KwRes r = kw_run(true, 1, 2, 2, -1, 150, 0, KW_WAIT_MS);
+    CHECK(r.helds[0] > 0 && r.sets == 1 && r.keep[0] && !r.keep[1] && r.kind[0] == LTD_OWN && r.beats[0] == 1);
+    g_kw_nolook0 = g_kw_nolook1 = 0;
+    g_kwloot = false;
+}
+
 int main(void) {
     CHECK(NET_KILLS_DEFAULT == true);  // (s197: killsync is compiled ON; the glue's on-by-default checks are in net_glue_test.c / net_melty_test.c)
     test_list();
@@ -774,6 +1080,11 @@ int main(void) {
     test_moon_three_games();
     test_moon_saturated();
     test_ask_flood_and_caps();
+    test_moon_source();
+    test_again_rate();
+    test_kw_core();
+    test_kw_two_games();
+    test_kw_loot_wait();  // (s309 kwloot)
     printf("kills_test: %d/%d passed\n", runs - fails, runs);
     return fails ? 1 : 0;
 }

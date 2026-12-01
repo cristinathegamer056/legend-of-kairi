@@ -4,7 +4,7 @@
 
 > [!WARNING]
 > **Early alpha:** bugs and crashes are likely. Back up your Savage Wind saves (`Savage Wind/save`) before you play.
-> **0.2.5-alpha plays on your own.** Co-op is in 0.1.4-alpha only for now (see [Which version do I need?](#which-version-do-i-need)).
+> **Two downloads:** single player (no network code at all) or multiplayer. See [Which download?](#which-download).
 
 Play **The Legend of Zelda: Breath of the Wild** (on the [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) PC
 recompilation) as **Sora from Kingdom Hearts II Final Mix**, with Roxas, Mickey, Donald and Goofy, KH2's combos,
@@ -45,16 +45,25 @@ magic, Drive Forms and summons, and KH2's own menus and HUD.
 - KH2's command menu, shortcuts, HP / MP / Drive gauges and Equipment menu drawn in BotW
 - Skateboards in front of the Great Plateau shrines
 - KAIRI title and loading screen logos
-- Co-op multiplayer for up to 4 players, in 0.1.4-alpha (see [Multiplayer](#multiplayer))
+- Co-op multiplayer over Tailscale in the multiplayer download: up to 4 players on Windows, 2 on a Steam Deck (see
+  [Multiplayer](#multiplayer-tailscale))
 
-## Which version do I need?
+## Which download?
 
-| You want to | Legend of Kairi | Savage Wind |
+Every release has two downloads. Pick one:
+
+| You want to | Windows | Steam Deck / Linux |
 |---|---|---|
-| Play on your own (newest) | **0.2.5-alpha** | **0.6.0-alpha.6** (a 0.5.3-alpha.5 folder is upgraded for you) |
-| Play co-op with friends (up to 4) | **[0.1.4-alpha](https://github.com/tvllerr/legend-of-kairi/releases/tag/v0.1.4-alpha)** | **0.4.1-alpha.4** |
+| Play on your own | `Legend-of-Kairi-0.3.0-alpha.zip` | `Legend-of-Kairi-0.3.0-alpha-linux-x86_64.tar.gz` |
+| Play with friends too (up to 4 on Windows) | `Legend-of-Kairi-0.3.0-alpha-multiplayer.zip` | `Legend-of-Kairi-0.3.0-alpha-linux-x86_64-multiplayer.tar.gz` |
 
-Co-op is not in 0.2.5-alpha yet. Everybody in a co-op game needs the very same release, so co-op players stay on 0.1.4.
+The **single-player** download has no multiplayer code at all: it never opens a network connection, so Windows never asks
+about the firewall, and it has no *Invite friends* box or Multiplayer launcher. The **multiplayer** download plays on your
+own too, and adds co-op (see [Multiplayer](#multiplayer-tailscale)). Both need Savage Wind **0.6.0-alpha.6** (a 0.5.3-alpha.5
+folder is upgraded for you). Everybody in a co-op game needs the very same release.
+
+Co-op used to be in 0.1.4-alpha only (with Savage Wind 0.4.1-alpha.4). 0.3.0 has co-op of its own and does not play
+with 0.1.4: everybody moves to the 0.3.0 multiplayer download, on Savage Wind 0.6.0-alpha.6 (see [Requirements](#requirements)).
 
 ## Requirements
 
@@ -68,7 +77,8 @@ Co-op is not in 0.2.5-alpha yet. Everybody in a co-op game needs the very same r
 
 ## Install
 
-1. Download `Legend-of-Kairi-0.2.5-alpha.zip` from [Releases](https://github.com/tvllerr/legend-of-kairi/releases/latest).
+1. Download `Legend-of-Kairi-0.3.0-alpha.zip` (single player) or `Legend-of-Kairi-0.3.0-alpha-multiplayer.zip`
+   (multiplayer) from [Releases](https://github.com/tvllerr/legend-of-kairi/releases/latest).
 2. Right-click it > **Extract All...** into an empty folder (not inside the Savage Wind folder).
 3. Double-click **Install Legend of Kairi.cmd**.
 4. Click **Choose...** next to *Savage Wind folder* and pick the `Savage Wind` folder (the one with `extracted` inside).
@@ -76,7 +86,20 @@ Co-op is not in 0.2.5-alpha yet. Everybody in a co-op game needs the very same r
 5. Click **Install** and wait for the finish screen (about 15 minutes).
 
 **Updating:** double-click **Update Legend of Kairi.bat** in your install folder: it fetches the newest release, checks
-its signature and opens the installer on Update. Your saves are kept.
+its signature and opens the installer on Update. Your saves are kept. Updating stays on your download: a single-player
+install updates to the single-player one, a multiplayer install to the multiplayer one.
+
+**Switching:** download the other one, extract it, start its **Install Legend of Kairi.cmd** and pick your install folder
+under **Update an existing install**: your saves stay. Going back to single player removes the Multiplayer launcher and
+its shortcut (a copy with your friends' addresses and room key is kept in `work/removed`, and the multiplayer download
+uses it again).
+
+**Do not press Update in Savage Wind Configuration.** Legend of Kairi needs Savage Wind 0.6.0-alpha.6; the new 0.7.0 beta
+does not work with it yet (the game stops with a message if the folder was updated).
+
+The update from 0.2.5 to 0.3.0 leaves your Savage Wind folder as it is. A 0.2.5 install is single player, so **Update
+Legend of Kairi.bat** brings it to the single-player 0.3.0. Want co-op? Install the multiplayer download over it instead
+(see *Switching* above). Let it finish: the game can not start until the update is done.
 
 The update from 0.2.4 to 0.2.5 leaves your Savage Wind folder as it is. On Windows it builds Sora's data again with KH2's
 own poses (about 10-15 minutes); on the Steam Deck it takes a few seconds.
@@ -95,8 +118,7 @@ until the update is done.
 The update from 0.1.10 is a big one: it brings your Savage Wind 0.5.3 folder up to 0.6.0-alpha.6 where it is
 (it downloads the official Savage Wind 0.6.0-alpha.6 zip and keeps your game files, saves and settings; Savage Wind's
 own setup then runs for about 7 minutes), and it builds Sora's data again (about 15 minutes more). Let it finish: the
-game can not start between the Savage Wind upgrade and the end of the update. If you play co-op, don't update: stay on
-0.1.4.
+game can not start between the Savage Wind upgrade and the end of the update.
 
 If Savage Wind later updates itself past 0.6.0-alpha.6, the launcher tells you: wait for a Legend of Kairi release for
 that version, or unzip Savage Wind 0.6.0-alpha.6 over it again and run the installer.
@@ -104,33 +126,71 @@ that version, or unzip Savage Wind 0.6.0-alpha.6 over it again and run the insta
 ## Play
 
 - **Solo:** double-click **Play Legend of Kairi.bat**.
+- **With friends** (multiplayer download only): double-click **Play Legend of Kairi Multiplayer.bat** (or the **Legend of
+  Kairi Multiplayer** shortcut), after the set-up below.
 - Only one copy of the game can run at a time on one PC.
 - **BotW's button prompts (enter a shrine, open a chest, talk, pick up):** press **Triangle** on a PlayStation pad
   (Y on Xbox, X on Switch) or **Space** on the keyboard. In Sora mode Circle / E is the attack.
 
-## Multiplayer
+## Multiplayer (Tailscale)
 
 <img src="docs/sora_coop.gif" width="100%" alt="Co-op: one player's Sora in a blue outfit walks and swings, then the other player's Sora (from a Steam Deck, in another outfit) moves around next to him, each with Donald and Goofy">
 
 > [!NOTE]
-> Multiplayer is in **0.1.4-alpha** only (with Savage Wind 0.4.1-alpha.4); 0.2.5-alpha has no Multiplayer launcher.
-> Multiplayer works, but it is still glitchy and needs more development: enemy positions and copied enemy attacks can be
-> late or out of sync, and a hit may not land now and then. Please report what you see.
+> Multiplayer works, but it is still glitchy: enemy positions and copied enemy attacks can be late or out of sync, and a
+> hit may not land now and then. It has had only short tests, with two copies. Please report what you see.
 
-- Every player needs this **exact same release** (0.1.1 to 0.1.4 play together; 0.1.0 can't join them).
-- Players connect directly over UDP port 7790. Easiest: everyone installs [Tailscale](https://tailscale.com) and joins
-  the same tailnet.
-- Right-click **Play Legend of Kairi Multiplayer.bat** > **Edit**. On the `set PEERS` line, replace
-  `FILL-IN-FRIENDS-TAILSCALE-IP` with your friend's Tailscale IP (up to 3 friends, separated by commas, each with
-  `:7790`). Save it, then double-click it.
-- Synced: players, Drive Forms and effects, skateboards, ragdolls, shared enemy health and deaths, enemies moving and
-  attacking the same.
+This is in the **multiplayer** download only (`Legend-of-Kairi-0.3.0-alpha-multiplayer.zip`, on the Deck
+`Legend-of-Kairi-0.3.0-alpha-linux-x86_64-multiplayer.tar.gz`). Up to 4 players on Windows (you and 3 friends; only 2
+copies have been tested together so far); a Steam Deck plays with one friend. Every player:
+
+1. **Installs Tailscale** ([tailscale.com](https://tailscale.com/download), free) and signs in. Be in **one tailnet**: one
+   of you invites the others (Tailscale admin console > Users > *Invite external users*).
+2. **Copies each friend's Tailscale name or address**: the PC's name (`my-pc`) or the `100.x.y.z` number Tailscale shows
+   next to each friend's PC.
+3. Runs the **exact same Legend of Kairi release** (the game refuses a friend on another release, or with a wrong room
+   key, and a message says why).
+4. Starts **Install Legend of Kairi.cmd** again and presses **Invite friends**: puts in your name, the friends' names or
+   addresses (one a line) and a **room key**, the same secret words for everybody (press **Make one** and send it to your
+   friends in a private message). Save. The box also shows **your own** address to send them. (By hand instead:
+   right-click **Play Legend of Kairi Multiplayer.bat** > **Edit**, the `set "PEERS=` and `set "ROOMKEY=` lines.)
+5. Double-clicks **Play Legend of Kairi Multiplayer.bat**. The first time, Windows asks to let `savagewind.exe` through
+   the firewall: allow it on **Private networks**. The game uses **UDP port 7790**.
+
+Each player keeps his own save (what the shared play changes is below, under Playing online safely). An update keeps your
+friends' addresses and the room key. **Play Legend of Kairi.bat** stays single player.
+
+Steam Deck: see `README-DECK.md` in the Linux package > Multiplayer (`~/LegendOfKairi/kairi-mp.sh --setup`).
+
+### Playing online safely
+
+- **Only play with people you trust.** Anyone with your room key can join your game.
+- **Use Tailscale.** It keeps the game's traffic between your own devices and your friends' devices, encrypted.
+- **Never port-forward UDP 7790** (or any port) on your router to the internet for this game. You do not need it.
+- **The room key is a password.** Do not post it in a chat, a stream, a video or a screenshot, and do not share your
+  launcher or `choices.json` with it inside. The bug report (**Make bug report.bat**) takes it out for you. Use the
+  **Make one** key, or 16 or more characters; a short or common word is easy to guess.
+- If you think someone else has your key, make a new one and send it only to your friends.
+- **What a friend's game can change in yours:** only the shared play: loot and drops, map items he picked up (gone in
+  your world too, back after a Blood Moon), shared EXP for enemies killed near you, and hits in duels you accepted.
+  Your game saves that like your own play. It never runs commands, opens or writes files, or changes your settings, and
+  every packet is checked (a broken or hostile one is dropped).
+- Legend of Kairi is an **unofficial fan mod**, not made or supported by Nintendo or Square Enix. It is provided **as
+  is**, under the MIT License, with **no warranty**: you play online at your own risk.
+
+**Shared in a room:** players, Drive Forms and effects, enemy health, deaths and attacks (a friend's kill counts in your
+game too, even far away), loot and drops, map items a friend took, crates and objects (metal crates moved with Magnesis
+too), friends' horses, weapons, arrows, bombs, runes, fire, skateboards, ragdolls, the time of day, and duels. Menus do
+not pause the game in a room. **Not shared:** chests, shrines, Koroks and other world progress.
+
+Known issues for this release are on its [release page](https://github.com/tvllerr/legend-of-kairi/releases/tag/v0.3.0-alpha).
 
 ## Steam Deck / Linux
 
-A native Linux build is on the [0.2.5-alpha release](https://github.com/tvllerr/legend-of-kairi/releases/tag/v0.2.5-alpha):
-`Legend-of-Kairi-0.2.5-alpha-linux-x86_64.tar.gz`. Single player, Savage Wind 0.6.0-alpha.6. **No Windows PC needed:**
-it builds the mod's data on the Deck itself.
+A native Linux build is on the [0.3.0-alpha release](https://github.com/tvllerr/legend-of-kairi/releases/tag/v0.3.0-alpha):
+`Legend-of-Kairi-0.3.0-alpha-linux-x86_64.tar.gz` (single player) or
+`Legend-of-Kairi-0.3.0-alpha-linux-x86_64-multiplayer.tar.gz` (also co-op with one friend, on a Windows PC or another
+Deck). Savage Wind 0.6.0-alpha.6. **No Windows PC needed:** it builds the mod's data on the Deck itself.
 
 - **You need:** your own BotW 1.9.0 game files (a folder with `exefs/` and `romfs/`), the Steam KINGDOM HEARTS HD
   1.5+2.5 ReMIX on the Deck **unmodded** (a KH2 mod that changed the `kh2_*.pkg` files is refused; your KH2 folder is
@@ -143,8 +203,12 @@ it builds the mod's data on the Deck itself.
 - **Steam:** Steam > Games > *Add a Non-Steam Game to My Library* > Browse > `~/LegendOfKairi/kairi.sh` (no Proton /
   compatibility tool). Then play it from Game Mode. Always start it through Steam (a game started outside Steam gets no
   controller input in Game Mode).
-- **Update (from Linux 0.2.2 or 0.2.1):** run `~/LegendOfKairi/update.sh` (it checks the author's signature, keeps saves and
-  settings, builds the new data; 0.2.1 keeps working until the new data is built and checked).
+- **Update (from an older Linux release, like 0.2.5):** run `~/LegendOfKairi/update.sh` (it checks the author's signature,
+  keeps saves and settings, builds the new data; the old version keeps working until the new data is built and checked).
+  It stays on your download (a 0.2.x install is single player); for co-op, install the multiplayer package over it
+  (`./install.sh` from its unpacked folder).
+- **Multiplayer (multiplayer package):** run `~/LegendOfKairi/kairi-mp.sh --setup` once, then add a second Steam shortcut
+  to `~/LegendOfKairi/kairi-mp.sh` (no Proton) and play from it. `kairi.sh` stays single player.
 - Built and checked on a Steam Deck; other Linux PCs are not proven yet.
 - Saves and settings: `~/LegendOfKairi/sw/save/` and `~/LegendOfKairi/sw/savagewind.ini`. Full steps: `README-DECK.md`
   in the package.
@@ -154,7 +218,7 @@ it builds the mod's data on the Deck itself.
 - **Something wrong? Make a bug report:** close the game, double-click **Make bug report.bat** (next to the Play
   launchers). A `Legend of Kairi bug report <date>.zip` appears on your Desktop: send it to tvllerr (a GitHub issue
   here or a message on Twitter) with what you saw. It holds the logs, launchers, `savagewind.ini` and system info
-  (Windows, graphics card, RAM); no saves, no game files, friends' IPs removed.
+  (Windows, graphics card, RAM); no saves, no game files, and your room key, friends' addresses and names removed.
 - **Sora / Roxas invisible:** if the model can't be drawn, a short line in the bottom-left corner says why. A
   screenshot of it plus the bug report zip is all we need. (0.1.0-0.1.2 didn't draw them on AMD and Intel graphics:
   update to 0.1.3.)
@@ -164,10 +228,22 @@ it builds the mod's data on the Deck itself.
 - **0.2.1's install stopped at "Check every file"** with 53 model files listed (`forms/anti_model.bin`,
   `chicken_model.bin`...): fixed in 0.2.2. Unzip 0.2.2 into a new empty folder and install from there (same Savage Wind
   folder; saves are kept, they live in the Savage Wind folder).
+- **The install stopped with "Access is denied" (WinError 5) on its first run:** run it again: it finishes on the second
+  try (Windows briefly locks a file it just wrote).
 - **The install stopped:** the install window shows the step and has **Open logs**. Send the `work/logs` folder to tvllerr.
 - **The game misbehaves:** the game's log is in `logs/last.log` next to the launchers (the run before is `prev.log`).
 
 ## Download check
+
+`Legend-of-Kairi-0.3.0-alpha.zip` sha256: `ae60bb067df5a97b01763350d1f810b010097573b63e3b1444729b70a36146cf`
+
+`Legend-of-Kairi-0.3.0-alpha-multiplayer.zip` sha256: `33b58303120067bab7ab6a9fba233cf83129bd31c0b680cf70232244f9112437`
+
+`Legend-of-Kairi-0.3.0-alpha-linux-x86_64.tar.gz` (Steam Deck / Linux) sha256:
+`561e3fe60e918c26b73508de302a28363f2980b5b192bf9ab0090842419c4319`
+
+`Legend-of-Kairi-0.3.0-alpha-linux-x86_64-multiplayer.tar.gz` (Steam Deck / Linux, multiplayer) sha256:
+`aae5987bfb5e0d7372c829563ca3c9e5a06fd82f4aecb1414511c40a400bf0b8`
 
 `Legend-of-Kairi-0.2.5-alpha.zip` sha256: `0cd17d20b7b7f67a803a882357f37fb519e12d57d5ab4b63557aa89633177876`
 

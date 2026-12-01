@@ -105,6 +105,19 @@ static inline bool du_horse_name(const char *nm) {
     return nm && (!strncmp(nm, "Animal_Horse", 12) || (!strncmp(nm, "GameRomHorse", 12) && !strstr(nm, "Saddle") && !strstr(nm, "Reins")) ||
                   !strcmp(nm, "GameROMMotorcycle"));
 }
+// (s310 nits 2+3, review310 NITs 2 + 3) one actor of duelhorseall's walk (sora_duel.h du_own_horse_scan): its flat distance to at
+// when it is a horse du_horse_name knows within DU_WALK_DY of at's height; -1 = not one. mtx reads its 3x4 matrix (the game's
+// no_mtx; a test's fake).
+// DU_WALK_DY: the friend pick's |dy| < 3 m (du_input_prompt): a horse on a stable roof / under a bridge does not block "Duel".
+// GUESS: at = g_body and the horse's matrix origin both sit about at the feet (as the friend pick assumes for his feet).
+#define DU_WALK_DY 3.0f
+typedef bool (*DuMtxFn)(uint64_t a, float m[12]);
+static inline float du_walk_one(uint64_t a, const char *name, DuMtxFn mtx, const float at[3]) {
+    float m[12];
+    if (!du_horse_name(name) || !mtx(a, m)) return -1.0f;  // (the name first, as nh_look: no matrix read for every other actor)
+    if (!(fabsf(m[7] - at[1]) < DU_WALK_DY)) return -1.0f;  // (s310 nits 3; a NaN height = not one)
+    return hypotf(m[3] - at[0], m[11] - at[2]);
+}
 // (s291 duelride, s291 lab: copy2 got "Duel" toward pc riding 0.9 m away; the stall horses were the only horses duelhorse saw)
 // why the "Duel" prompt is not offered now: DURB_NONE it may be; DURB_WE_RIDE our Link rides; DURB_PUPPET a friend's horse puppet
 // (nethorse) within the duelhorse distance (puppet_m < 0 = none shown; horse_m <= 0 = duelhorse 0: puppets do not count).
@@ -325,7 +338,8 @@ static inline bool du_peer_gone(uint64_t count0, uint64_t last_flag_ms, uint64_t
 // ---- (s289) a HIT's src (the wire's u8, sora_net_proto.h): 0 blade, 1 Fire, 2 Blizzard, 3 Thunder, 4 Keyblade throw, 6 Magnet,
 // 7 Reflect. Src numbers are reserved: 4 = Keyblade throw, 5 = BotW weapon throw, 6 = Magnet, 7 = Reflect (recon/s289/S289_HELPER_DUELPLAN.md).
 // Any src is damage (net_unpack_duel does not check it); a game without its name logs "another attack" (an older build: "Thunder").
-enum { DU_SRC_BLADE = 0, DU_SRC_FIRE, DU_SRC_BLIZZARD, DU_SRC_THUNDER, DU_SRC_KBTHROW, DU_SRC_MAGNET = 6, DU_SRC_REFLECT = 7 };
+// (s292 magslam) 8 = Magnesis: a Magnesis object slammed into him (sora_magslam.h, live magslam).
+enum { DU_SRC_BLADE = 0, DU_SRC_FIRE, DU_SRC_BLIZZARD, DU_SRC_THUNDER, DU_SRC_KBTHROW, DU_SRC_MAGNET = 6, DU_SRC_REFLECT = 7, DU_SRC_MAGNESIS = 8 };
 static inline const char *du_src_name(int src) {
     switch (src) {
     case DU_SRC_BLADE: return "blade";
@@ -335,6 +349,7 @@ static inline const char *du_src_name(int src) {
     case DU_SRC_KBTHROW: return "Keyblade throw";
     case DU_SRC_MAGNET: return "Magnet";    // (s289 duelmagnet: the pull's one hit, sora_duel_magnet.h)
     case DU_SRC_REFLECT: return "Reflect";  // (s289 duelreflect: Reflect's burst, sora_duel_reflect.h)
+    case DU_SRC_MAGNESIS: return "Magnesis";  // (s292 magslam: sora_magslam.h)
     default: return "another attack";
     }
 }
@@ -401,4 +416,46 @@ static inline bool du_facing(const float me[3], const float fw[2], const float f
 // the front half plane test of a hit at "from" on a body at p facing yaw (0 = +z): KH2's front / back flinch
 static inline bool du_from_front(const float p[3], float yaw, const float from[3]) {
     return (from[0] - p[0]) * sinf(yaw) + (from[2] - p[2]) * cosf(yaw) >= 0;
+}
+// (s310 dueldiag) "duel diag": the checks of the asker's "Duel" prompt for ONE friend, as one log line (read-only; the numbers are the
+// ones du_input_prompt tests). Pure, so the host test can read every field. A "no" does not mean the prompt is blocked by that alone:
+// the prompt needs every line "ok". Angle = flat angle between Sora's facing fw and the friend (0 = straight ahead, DU_FACE_DEG max).
+typedef struct {
+    int slot;                  // 1-based, as "duel ask <slot>"
+    const char *name;
+    bool slot_ok, have_pose;   // net_duel_slot_ok / a drawn pose here
+    float dist, near_m, ang_deg, dy;
+    uint16_t flags;            // the friend's newest SNAP flags
+    bool bad_flags;            // flags & (NF_DEAD | NF_LOADING | NF_DUEL | NF_DOWNED): the prompt skips him
+    bool he_rides;
+    const char *phase, *gate;  // our phase name, the strict gate's text ("ok" = open)
+    float idle_s;              // standing still this long (DU_IDLE_MS needed)
+    float cool_left_s;         // DU_COOL_MS cooldown left, 0 = over
+    float horse_m, horse_cap;  // duelhorse: nearest BotW-list horse (-1 none) and the key (0 = off)
+    int ride_why;              // du_ride_block (DURB_*)
+    float own_horse_m;         // duelhorseall: nearest GameRomHorse* (-1 none); own_on = the key
+    bool own_on;
+} DuPromptDiag;
+static inline float du_face_angle_deg(const float me[3], const float fw[2], const float f[3]) {
+    float dx = f[0] - me[0], dz = f[2] - me[2], d = hypotf(dx, dz);
+    if (d < 0.5f) return 0.0f;
+    float c = (dx * fw[0] + dz * fw[1]) / d;
+    c = c > 1.0f ? 1.0f : c < -1.0f ? -1.0f : c;
+    return acosf(c) * 180.0f / 3.14159265f;
+}
+static inline int du_prompt_diag_fmt(char *out, size_t n, const DuPromptDiag *g) {
+    if (!g->slot_ok || !g->have_pose)
+        return snprintf(out, n, "[duel] diag friend %d \"%s\": %s (no \"Duel\" toward him), phase %s, gate %s, cooldown %.1f s",
+                        g->slot, g->name, !g->slot_ok ? "not a duel friend (other player / not live)" : "no pose drawn here (hidden / another map)", g->phase, g->gate, g->cool_left_s);
+    char hs[48], hh[48];
+    snprintf(hs, sizeof hs, "%s", g->horse_cap <= 0 ? "off" : g->horse_m < 0 ? "none near" : "BLOCKS");
+    snprintf(hh, sizeof hh, "%s", !g->own_on || g->horse_cap <= 0 ? "off" : g->own_horse_m < 0 ? "none near" : g->own_horse_m <= g->horse_cap ? "BLOCKS" : "far");
+    bool bad_fl = g->bad_flags;
+    return snprintf(out, n,
+        "[duel] diag friend %d \"%s\": dist %.1f m (near %.1f: %s), facing %.0f deg (max %.0f: %s), dy %.1f m (max 3: %s), flags 0x%x (%s), rides %s, "
+        "phase %s, gate %s, idle %.1f s (%.2f needed), cooldown %.1f s, duelhorse %s (%.1f m), duelride %s, duelhorseall %s (%.1f m)",
+        g->slot, g->name, g->dist, g->near_m, g->dist <= g->near_m ? "ok" : "TOO FAR", g->ang_deg, DU_FACE_DEG, g->ang_deg <= DU_FACE_DEG ? "ok" : "NOT FACING",
+        g->dy, fabsf(g->dy) < 3.0f ? "ok" : "TOO HIGH/LOW", g->flags, bad_fl ? "BLOCKS" : "ok", g->he_rides ? "BLOCKS" : "no", g->phase, g->gate,
+        g->idle_s, DU_IDLE_MS / 1000.0f, g->cool_left_s, hs, g->horse_m, g->ride_why == DURB_NONE ? "ok" : g->ride_why == DURB_WE_RIDE ? "BLOCKS (we ride)" : "BLOCKS (puppet near)",
+        hh, g->own_horse_m);
 }
