@@ -2453,11 +2453,14 @@ static void pad_tap(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t 
         *b &= ~(BTN_ATTACK | BTN_JUMP | BTN_ROLL | BTN_CLIMB), *lx = *ly = 0;
         g_held = *b, g_lx = 0, g_ly = 0;
     }
-    if (g_eat_rx) *rx = 0;
-    if (g_eat_ry) *ry = 0;  // (kh2-lockview: y = the lock camera's zoom)
+    // (kh2-lockview review: Sora's tick does not run in BotW's pause / map, so these hold their last value there: the
+    // menus get the real right stick, not a lock camera's eaten axes or frozen steer)
+    bool paused = *(volatile uint32_t *)(uintptr_t)PAUSE_STATE != 0;
+    if (g_eat_rx && !paused) *rx = 0;
+    if (g_eat_ry && !paused) *ry = 0;  // (kh2-lockview: y = the lock camera's zoom)
     if (sm_fps_eat_rs()) *rx = 0, *ry = 0;  // (s137 fps: g_rx_raw / g_ry_raw above keep the real stick for the FPS camera)
     if (g_eat_zr) *b &= ~BTN_R2;
-    if (g_cam_rx) *rx = clamp_axis(*rx + g_cam_rx);
+    if (g_cam_rx && !paused) *rx = clamp_axis(*rx + g_cam_rx);
     __atomic_fetch_or(&g_seen, *b, __ATOMIC_RELAXED);
     // (s86 glitch part 2: "in the botw menu i cant press left trigger to go to the left page": ZL was always eaten as
     // KH2's lock-on. BotW's pause menu / map (pause state 2) keeps ZL, L and the d-pad: Sora's tick doesn't run there,
@@ -3124,7 +3127,7 @@ static void lockcam_tick(const Target *t, int n, const float p[3], float to_u, u
     bool flicked = flick && flick != g_lc.flick;
     g_lc.flick = flick;
     // (R2 held: the stick is the switch, not a camera turn - else each flick frame dropped the swing and re-logged it)
-    int fl = g_flick && !(g_kh2_lockview && !LV.failed);  // (kh2lockview: only R2 + flick switches)
+    int fl = g_flick && !lv_owns();  // (kh2lockview: only R2 + flick switches while its camera runs; review: the setting alone kept that with BotW's camera)
     g_eat_rx = lk && (fl || (held & BTN_R2)), g_eat_zr = lk && !fl;
     if (!lk) { g_lc.on = g_lc.prev_ok = false, g_cam_rx = 0; return; }
     if (flicked && (fl || (held & BTN_R2))) {
@@ -3192,7 +3195,7 @@ static void lv_spring(float s[3], const float t[3], float k, float kh) {
 static bool sm_fps_busy(void);
 static void lv_off(const char *why) {
     if (LV.on && LV.set) LV.set(false, NULL, NULL, NULL);
-    if (LV.on) LOG("[sora] kh2lockview: off (%s)\n", why);
+    if (LV.on) LOG("[sora] kh2lockview: off (%s)\n", why), g_cam_rx = 0;  // (review: no steer of ours left in BotW's camera)
     LV.on = LV.out = false, g_eat_ry = 0;
 }
 static void lockview_tick(const Target *t, int n, const float p[3], float to_u, float kh) {
@@ -3204,6 +3207,7 @@ static void lockview_tick(const Target *t, int n, const float p[3], float to_u, 
         LV.state = (int (*)(void))(void *)GetProcAddress(ex, "linkpos_camera_override_state");
         LV.botw = (bool (*)(float *, float *))(void *)GetProcAddress(ex, "linkpos_camera_botw");
     }
+    if (!p) g_eat_rx = g_eat_ry = g_eat_zr = 0, g_cam_rx = 0;  // (review: Link has the pad, lockcam_tick does not run: no eaten / steered stick left from the lock)
     const Target *lk = g_targets_on && g_lock.locked ? target_of(t, n, g_lock.actor) : NULL;
     if (!lk || LV.lock_actor != (lk ? g_lock.actor : 0)) {  // (a new lock or a switch: a failed override gets another try on a new lock only)
         if (!lk || !LV.lock_actor) LV.failed = false;
@@ -3225,6 +3229,7 @@ static void lockview_tick(const Target *t, int n, const float p[3], float to_u, 
             }
             return;
         }
+        if (!LV.state()) { lv_off("override lapsed (load / pause): handed over at once"); return; }  // (review: no blend from a stale view)
         if (!LV.out) LV.out = true, LV.out_t = 0, g_eat_ry = 0, LOG("[sora] kh2lockview: lock ended, blending back to BotW's camera\n");
         LV.out_t += kh;
         if (!have_botw || LV.out_t >= g_lv_out_frames) { lv_off(have_botw ? "blend back done" : "BotW's own view not seen: handed over at once"); LV.post = 60; return; }
@@ -3266,7 +3271,7 @@ static void lockview_tick(const Target *t, int n, const float p[3], float to_u, 
     if (!high && !sx && ((u1 | u2) & 12)) {
         int u = (u1 & 12) ? u1 : u2;
         float w = wrap(atan2f(lk->d[0], lk->d[1]) + (u & 4 ? 0.3490658f : -0.3490658f));
-        if (fabsf(wrap(w - LV.want)) > 1 * PI / 180) LOG("[sora] kh2lockview: swing (target 0x%x, chest 0x%x) -> %.0f deg\n", u1, u2, w * 180 / PI);
+        if (fabsf(wrap(w - LV.want)) > 10 * PI / 180) LOG("[sora] kh2lockview: swing (target 0x%x, chest 0x%x) -> %.0f deg\n", u1, u2, w * 180 / PI);
         LV.want = w;
     }
     int below = ((u1 & 3) == 2) + ((u2 & 3) == 2);
@@ -8651,7 +8656,7 @@ static void sora_mod_frame_body(void) {
     }
     savepic_note(vk_frame_counter(), false);
     float p[3];
-    if (!linkpos_link_pos(p)) { g_nd_nolink++; g_note_fl |= SORA_MELTY_FRAME_LOADING; /* (s209) */ g_dg_nolink = t0 != 0 && !g_loading && !g_go_screen;  /* (g_t0 is never cleared: a load / Game Over is not E2) */ mg_other("load / no Link"); pl_cancel("load / no Link"); sm_end("load / no Link"); lflash_early(vk_frame_counter(), true); drive_off(); sora_draw_off(); sora_hud_off(); skt_quiet(); return; }
+    if (!linkpos_link_pos(p)) { g_nd_nolink++; g_note_fl |= SORA_MELTY_FRAME_LOADING; /* (s209) */ g_dg_nolink = t0 != 0 && !g_loading && !g_go_screen;  /* (g_t0 is never cleared: a load / Game Over is not E2) */ mg_other("load / no Link"); pl_cancel("load / no Link"); sm_end("load / no Link"); lv_off("load / no Link"); lflash_early(vk_frame_counter(), true); drive_off(); sora_draw_off(); sora_hud_off(); skt_quiet(); return; }
     uint64_t present = vk_frame_counter();
     g_body[0] = p[0], g_body[1] = p[1], g_body[2] = p[2];
     g_mto.in_world = t0 && !g_loading;  // (s201 mtest)
@@ -9315,7 +9320,7 @@ static void sora_mod_frame_body(void) {
         if (!puppet) { g_hw = 0, g_hw_t = 0; if (g_hp_on) LOG("[handpose] off\n"), g_hp_on = false; }  // (s102 handpose)
         if (!puppet && S.puppet) LOG("[sora] puppet off (state %#x)\n", sw);
         S.puppet = puppet;
-        lockview_tick(NULL, 0, NULL, 0.01f * g_k, kh_step());  // (kh2-lockview: Link has the pad - climb, stagger, event: blend back to BotW's camera, no lapse snap; hud-new2.log)
+        lockview_tick(NULL, 0, NULL, 0.01f * g_k, kh_step());  // (kh2-lockview: Link has the pad - climb, stagger, event: blend back to BotW's camera, no lapse snap)
         if (!puppet) {
             // (s50, roadmap 5: in the DEAD_HOLD after Continue he stands under the fading tip - Link stays hidden
             // there too, Sora comes after it; while dying / on the Game Over menu BotW's own Link is shown)

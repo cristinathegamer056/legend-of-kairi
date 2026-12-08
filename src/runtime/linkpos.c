@@ -3961,8 +3961,15 @@ void linkpos_camera_set(bool on, const float pos[3], const float at[3], const fl
         cam_probe_reset();
         return;
     }
-    if (!g_camset.on) g_cambotw.frame = 0;  // (kh2-lockview: BotW's own view is caught again from this override on)
-    if (!g_camset.on) LOG("[linkpos] camera override on (FPS Mode first person%s)\n", g_camp.state == 2 ? ", kept before" : "");  // (the probe state survives a lapse / pause: no Sora flash after each pause)
+    if (!g_camset.on) {  // (kh2-lockview: BotW's own view is caught again from this override on; review: start from its view
+        // now, as BotW writes pos / at only when its view changes - a still camera would leave none for the blend back)
+        g_cambotw.frame = 0;
+        if (g_cam && in_guest(g_cam) && cam_alive((const float *)(uintptr_t)g_cam)) {  // (g_cam = the pos address, as in linkpos_camera_botw)
+            const float *f = (const float *)(uintptr_t)g_cam;
+            memcpy(g_cambotw.pos, f, 12), memcpy(g_cambotw.at, f + 3, 12), g_cambotw.frame = vk_frame_counter();
+        }
+    }
+    if (!g_camset.on) LOG("[linkpos] camera override on%s\n", g_camp.state == 2 ? " (kept before)" : "");  // (the probe state survives a lapse / pause: no Sora flash after each pause)
     memcpy(g_camset.pos, pos, 12), memcpy(g_camset.at, at, 12), memcpy(g_camset.up, up, 12);
     g_camset.at_frame = vk_frame_counter(), g_camset.on = true;
     g_cam_wanted = true;
@@ -4006,7 +4013,7 @@ static bool cam_is_scanned(uint64_t pos_addr) {
 // (kh2-lockview) BotW's OWN camera while the override runs: the pos / at its controller set on g_cam just before our
 // substitution (the struct then holds ours). The DLL's KH2 lock camera steers BotW's yaw toward its own with these and
 // blends back to them on release. linkpos_camera_botw(pos, at): false when not seen since the override went on. BotW's camera
-// writes pos / at only when its view changes (kh2-lockview lv3: a still Sora = one write), so the last one seen stays valid.
+// writes pos / at only when its view changes (a still Sora = one write), so the last one seen stays valid.
 bool linkpos_camera_botw(float pos[3], float at[3]) {
     extern uint64_t vk_frame_counter(void);
     if (!g_camset.on) {  // (no override: g_cam IS BotW's camera)
@@ -4024,7 +4031,7 @@ static void lookat_mtx_hook(Cpu *c) {
     if (g_camset.on && in_guest(self) && cam_is_scanned(self + CAM_POS) && !*(volatile uint32_t *)(uintptr_t)PAUSE_STATE) {
         float *f = (float *)(uintptr_t)(self + CAM_POS);
         if (cam_alive(f)) {  // (finite, unit up, `at` within 100 u of Link: never a stale address reused by another camera)
-            if (memcmp(f, g_camset.pos, 12) || memcmp(f + 3, g_camset.at, 12)) {  // (any scanned copy: lv5 g_cam alone went stale)  // (kh2-lockview: BotW's own, not ours again)
+            if (memcmp(f, g_camset.pos, 12) || memcmp(f + 3, g_camset.at, 12)) {  // (kh2-lockview: BotW's own, not ours again; any scanned copy, as g_cam alone went stale in a test)
                 extern uint64_t vk_frame_counter(void);
                 memcpy(g_cambotw.pos, f, 12), memcpy(g_cambotw.at, f + 3, 12), g_cambotw.frame = vk_frame_counter();
                 if (!(++g_cambotw.n % 120)) LOG("[linkpos] kh2-lockview: BotW's own view caught %u times (this one on %s)\n", g_cambotw.n, self + CAM_POS == g_cam ? "g_cam" : "a scan copy");
@@ -6086,6 +6093,7 @@ void linkpos_frame(void) {
 
 RT_ON_RESET(linkpos_reset) {  // in-place reboot: guest memory is wiped; the frame count starts again
     g_last_pinfo = 0;
+    memset(&g_cambotw, 0, sizeof g_cambotw);  // (kh2-lockview: BotW's view from the wiped world)
     redir_drop(0, "reboot");
     // (s111 review) a camera scan still running / waiting holds addresses of the wiped world: drop it (the worker sees
     // the new gen and frees its own result), so a stale result is never applied and the present-count restart cannot

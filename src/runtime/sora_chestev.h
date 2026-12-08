@@ -48,7 +48,7 @@ static void chestev_tick(uint64_t present, const float p[3]) {
             return;
         }
     }
-    if (LV.on) {  // (kh2-lockview hudlock) our KH2 lock camera aims 30% toward the target, so a far target puts Link 45+ deg off
+    if (LV.on) {  // (kh2-lockview) our KH2 lock camera aims 30% toward the target, so a far target puts Link 45+ deg off
         // its axis: that is the player's camera, not a demo. User: "the kh2 hud disappears sometimes while locked on" (last.log
         // s5: event ON 4.1 m 44.9 deg, 12 m target). GUESS: no chest demo starts mid lock (our override would hide it anyway).
         on_n = 0, g_chev_det = false;
