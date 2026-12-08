@@ -3233,6 +3233,7 @@ static void lockview_tick(const Target *t, int n, const float p[3], float to_u, 
         LV.set(true, LV.es, LV.ls, up);
         return;
     }
+    if (!p) return;  // (called from the not-driving path: blend back only)
     float B[3] = {p[0], p[1] + 170 * to_u, p[2]};
     float T[3] = {p[0] + lk->d[0] * to_u, p[1] - lk->dy * to_u, p[2] + lk->d[1] * to_u};
     if (!LV.on || LV.out) {  // start: from BotW's view (or carry on from the blend back)
@@ -9312,6 +9313,7 @@ static void sora_mod_frame_body(void) {
         if (!puppet) { g_hw = 0, g_hw_t = 0; if (g_hp_on) LOG("[handpose] off\n"), g_hp_on = false; }  // (s102 handpose)
         if (!puppet && S.puppet) LOG("[sora] puppet off (state %#x)\n", sw);
         S.puppet = puppet;
+        lockview_tick(NULL, 0, NULL, 0.01f * g_k, kh_step());  // (kh2-lockview: Link has the pad - climb, stagger, event: blend back to BotW's camera, no lapse snap; hud-new2.log)
         if (!puppet) {
             // (s50, roadmap 5: in the DEAD_HOLD after Continue he stands under the fading tip - Link stays hidden
             // there too, Sora comes after it; while dying / on the Game Over menu BotW's own Link is shown)
