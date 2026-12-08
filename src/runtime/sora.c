@@ -3099,11 +3099,12 @@ static int g_follow = 1;          // live "set follow 0/1" (s47 user: KH2's lock
 static float g_follow_gain = 1.0f;  // live "set fgain <x10>": full stick at 1/gain rad while following
 static float g_follow_dead = 3;     // deg
 
-// (kh2-lockview) KH2's lock camera itself, not BotW's camera nudged (notes/specs/audit/B-lockon-extras.md, B-lockcam-kh2.md;
-// KH2 FM Steam exe sha1 2548F119...): while locked the DLL builds the view every frame and writes it with the exe's
-// linkpos_camera_set (the FPS Mode camera write). Off by default: SAVAGEWIND_SORA_KH2_LOCKVIEW=1 / live "set kh2lockview 1".
+// (kh2-lockview) KH2's lock camera itself, not BotW's camera nudged (KH2 numbers above lockview_tick; KH2 FM Steam exe
+// sha1 2548F119...): while locked the DLL builds the view every frame and writes it with the exe's linkpos_camera_set
+// (the FPS Mode camera write). On by default (played in game: "camera angle looking super accurate", the HUD stays up);
+// off: SAVAGEWIND_SORA_KH2_LOCKVIEW=0 / live "set kh2lockview 0".
 // It takes over lockcam_tick's camera part (swing / follow / turn); lockcam_tick still does the R2 + flick switch.
-static int g_kh2_lockview = 0;
+static int g_kh2_lockview = 1;
 static struct {
     bool on, failed, out, said_noexe;   // on: the override is ours; failed: LOST this lock (BotW's camera kept); out: blending back
     float yaw, want, d;                 // KH2 cam +0x5C yaw / +0x60 wanted yaw (BotW atan2(fx, fz) of the camera forward), +0x58 distance (KH cm)
@@ -8501,6 +8502,7 @@ static void sora_mod_frame_body(void) {
         if (g_adblock) LOG("[sora] adblock %d: the Aerial Dodge %s\n", g_adblock, g_adblock == 2 ? "deflects hits (Link's shield parry)" : "blocks hits");
         g_lock_botw = env_f("SAVAGEWIND_SORA_LOCK_BOTW", (float)g_lock_botw) != 0;
         g_kh2_lockview = env_f("SAVAGEWIND_SORA_KH2_LOCKVIEW", (float)g_kh2_lockview) != 0;
+        if (g_kh2_lockview) LOG("[sora] kh2lockview on: KH2's own lock-on camera while locked\n");
         if (g_lock_botw) LOG("[sora] lockbotw on: R1 lock-on reach per enemy type as in BotW (20 m for most)\n");
         {
             int lp = (int)env_f("SAVAGEWIND_SORA_LOCKPT", (float)g_lockpt);
