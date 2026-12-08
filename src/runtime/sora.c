@@ -3185,6 +3185,7 @@ static void lockcam_tick(const Target *t, int n, const float p[3], float to_u, u
 // The start springs from BotW's own view (no snap; KH2's 30-frame blend re:0x164870 is GUESS-level anyway); BotW's camera
 // keeps running under ours and is steered to our yaw with the right stick x (pad_tap), so the blend back on release is short.
 static float g_lv_look = 0.3f, g_lv_k_eye = 0.07f, g_lv_k_at = 0.10f, g_lv_out_frames = 20;
+static float g_lv_dist = 467;  // (lock camera rest distance, KH cm: KH2 uses 380 (re:0x718C00); user picked 467 = further out, eye ~4 m up; live "set lvdist <cm>")
 static int g_lv_xsign = 1, g_lv_ysign = 1, g_lv_bsign = 1;  // (bsign: the steer of BotW's own camera, live 'set lvbsign -1')
 static float g_lv_byaw = 999;  // live "set lvxsign -1" / "set lvysign -1": GUESS directions (y: stick up = closer)
 static float lv_len(const float v[3]) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
@@ -3248,7 +3249,7 @@ static void lockview_tick(const Target *t, int n, const float p[3], float to_u, 
         else if (!have_botw) return;  // (no camera found yet)
         else memcpy(cp, bp, 12), memcpy(ca, ba, 12);
         float fx = ca[0] - cp[0], fz = ca[2] - cp[2];
-        LV.yaw = LV.want = atan2f(fx, fz), LV.d = 380;
+        LV.yaw = LV.want = atan2f(fx, fz), LV.d = g_lv_dist;
         memcpy(LV.es, cp, 12), memcpy(LV.ls, ca, 12);
         LOG("[sora] kh2lockview: on (target %llx, yaw %.0f deg, %s)\n", (unsigned long long)g_lock.actor, LV.yaw * 180 / PI, LV.out ? "back from the blend" : "from BotW's view");
         LV.on = true, LV.out = false;
@@ -3276,7 +3277,7 @@ static void lockview_tick(const Target *t, int n, const float p[3], float to_u, 
     }
     int below = ((u1 & 3) == 2) + ((u2 & 3) == 2);
     if (below) LV.d -= 2 * below * kh;
-    else if (!sy && (vl <= 300 * to_u || !high)) LV.d += fmaxf(-kh, fminf(kh, 380 - LV.d));
+    else if (!sy && (vl <= 300 * to_u || !high)) LV.d += fmaxf(-kh, fminf(kh, g_lv_dist - LV.d));
     LV.d = LV.d < 250 ? 250 : LV.d > 500 ? 500 : LV.d;
     float e = wrap(LV.want - LV.yaw), mx = 0.1745329f * kh;
     LV.yaw = wrap(LV.yaw + (e > mx ? mx : e < -mx ? -mx : e));
@@ -7061,6 +7062,7 @@ static void live_poll(const float p[3], uint64_t present) {
             else if (!strcmp(key, "lvysign")) g_lv_ysign = v < 0 ? -1 : 1, LOG("[sora] lvysign %d\n", g_lv_ysign);
             else if (!strcmp(key, "lvbsign")) g_lv_bsign = v < 0 ? -1 : 1, LOG("[sora] lvbsign %d\n", g_lv_bsign);
             else if (!strcmp(key, "lvlook")) g_lv_look = v / 100.0f, LOG("[sora] lvlook %.2f\n", g_lv_look);
+            else if (!strcmp(key, "lvdist")) g_lv_dist = v < 250 ? 250 : v > 500 ? 500 : v, LOG("[sora] lvdist %.0f\n", g_lv_dist);
             else if (!strcmp(key, "lockcam")) g_lockcam = v != 0;
             else if (!strcmp(key, "camgain")) g_cam_gain = v / 10.0f;
             else if (!strcmp(key, "camlead")) g_cam_lead = (float)v;
