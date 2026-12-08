@@ -3185,7 +3185,7 @@ static void lockcam_tick(const Target *t, int n, const float p[3], float to_u, u
 // The start springs from BotW's own view (no snap; KH2's 30-frame blend re:0x164870 is GUESS-level anyway); BotW's camera
 // keeps running under ours and is steered to our yaw with the right stick x (pad_tap), so the blend back on release is short.
 static float g_lv_look = 0.3f, g_lv_k_eye = 0.07f, g_lv_k_at = 0.10f, g_lv_out_frames = 20;
-static float g_lv_dist = 467;  // (lock camera rest distance, KH cm: KH2 uses 380 (re:0x718C00); user picked 467 = further out, eye ~4 m up; live "set lvdist <cm>")
+static float g_lv_dist = 500;  // (lock camera rest distance, KH cm: KH2 uses 380 (re:0x718C00); user picked 500 = further out (the zoom max), eye ~5 m up; live "set lvdist <cm>")
 static int g_lv_xsign = 1, g_lv_ysign = 1, g_lv_bsign = 1;  // (bsign: the steer of BotW's own camera, live 'set lvbsign -1')
 static float g_lv_byaw = 999;  // live "set lvxsign -1" / "set lvysign -1": GUESS directions (y: stick up = closer)
 static float lv_len(const float v[3]) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
