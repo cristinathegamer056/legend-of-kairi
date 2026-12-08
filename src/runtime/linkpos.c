@@ -3691,6 +3691,16 @@ static uint64_t cam_apply(const CamScan *sc, const char *how) {
     for (int k = 0; k < g_ncams && !g_cam; k++)
         if (g_cam_score[k] == 2 && cam_score((const float *)(uintptr_t)g_cams[k], true) == 2) g_cam = g_cams[k];
     for (int k = 0; k < g_ncams && !g_cam; k++) if (g_cam_score[k] == 2) g_cam = g_cams[k];
+    {  // (kh2-lockview-lost test) SAVAGEWIND_LINK_CAM_PICK=n: the scan's first n score-2 cameras dropped from the list, the next one used (as after the user's death reload)
+        int drop = env_int("SAVAGEWIND_LINK_CAM_PICK", 0);
+        for (int k = 0; drop > 0 && k < g_ncams; k++)
+            if (g_cam_score[k] == 2) {
+                for (int j = k; j + 1 < g_ncams; j++) g_cams[j] = g_cams[j + 1], g_cam_score[j] = g_cam_score[j + 1];
+                g_ncams--, k--, drop--, g_cam = 0;
+            }
+        for (int k = 0; !g_cam && k < g_ncams; k++)
+            if (g_cam_score[k] == 2) g_cam = g_cams[k], LOG("[linkpos] camera scan: SAVAGEWIND_LINK_CAM_PICK -> %llx\n", (unsigned long long)g_cam);
+    }
     if (!g_cam && prev) g_cam = prev, LOG("[linkpos] camera scan: no new camera, keeping %llx\n", (unsigned long long)prev);
     for (int k = 0; k < g_nprojs && !g_proj; k++) if (proj_gameplay((const float *)(uintptr_t)g_projs[k])) g_proj = g_projs[k];
     for (int k = 0; k < g_nprojs; k++) {
@@ -3921,7 +3931,7 @@ bool linkpos_camera_view(float m[12]) {
 // kept / lost counted and logged; linkpos_camera_override_state(): 0 off, 1 written (not confirmed yet), 2 kept (3 frames in a row), 3 lost
 // (30 frames in a row, none kept): the DLL then falls back to BotW's camera. Never while paused; lapses 20 presents after the DLL's last call.
 static struct { volatile bool on; float pos[3], at[3], up[3]; uint64_t at_frame; } g_camset;
-static struct { volatile bool wrote; int keep_run, lost_run, state; uint32_t kept, lost, late; } g_camp;
+static struct { volatile bool wrote; int keep_run, lost_run, state; uint32_t kept, lost, late, oldonly; } g_camp;
 static int g_camlate = -1;
 static struct { float pos[3], at[3]; uint64_t frame; uint32_t n; } g_cambotw;
 static void cam_write_one(uint64_t cam) {
@@ -3956,7 +3966,8 @@ static void cam_probe_reset(void) { g_camp.wrote = false, g_camp.keep_run = g_ca
 void linkpos_camera_set(bool on, const float pos[3], const float at[3], const float up[3]) {
     extern uint64_t vk_frame_counter(void);
     if (!on || !pos || !at || !up) {
-        if (g_camset.on) LOG("[linkpos] camera override off (kept %u / lost %u frames, %u late rewrites)\n", g_camp.kept, g_camp.lost, g_camp.late);
+        if (g_camset.on) LOG("[linkpos] camera override off (kept %u / lost %u frames, %u late rewrites; %u kept that the old test called lost)\n", g_camp.kept, g_camp.lost,
+                              g_camp.late, g_camp.oldonly);
         g_camset.on = false;
         cam_probe_reset();
         return;
@@ -4054,23 +4065,38 @@ static void cam_hook_init(void) {
 
 // start of linkpos_frame (game thread): did the last write survive BotW's frame? (s137b) The test is the VIEW MATRIX before g_cam (what the
 // render uses), not pos / at: BotW may set pos / at again after its matrix update; the matrix must be the one our pos / at / up give.
-static float cam_mtx_miss(const float *c) {
-    float back[3] = {g_camset.pos[0] - g_camset.at[0], g_camset.pos[1] - g_camset.at[1], g_camset.pos[2] - g_camset.at[2]}, bl = len3(back);
+// (kh2-lockview-lost) The translation column is -R * eye: compared as is, a rotation off by 1 float ulp of `at` (1.2e-4 u at BotW's
+// coordinates ~2000) moves it by |eye| * 2e-5 = 5 cm -> "miss" 0.005, a false LOST while the view is the same (live: struct at vs ours
+// 0.0001 u, pos 0, matrix = struct exactly). So the eye is taken back out of the matrix (eye = -R^T t) and compared in world units:
+// the test no longer grows with the distance from the world origin. old_t = the old test (diag only).
+static float cam_mtx_miss_of2(const float *c, const float *P, const float *A, const float *U, bool old_t) {
+    float back[3] = {P[0] - A[0], P[1] - A[1], P[2] - A[2]}, bl = len3(back);
     if (bl < 1e-5f) return 1e9f;
     for (int i = 0; i < 3; i++) back[i] /= bl;
-    float r[3] = {g_camset.up[1] * back[2] - g_camset.up[2] * back[1], g_camset.up[2] * back[0] - g_camset.up[0] * back[2], g_camset.up[0] * back[1] - g_camset.up[1] * back[0]}, rl = len3(r);
+    float r[3] = {U[1] * back[2] - U[2] * back[1], U[2] * back[0] - U[0] * back[2], U[0] * back[1] - U[1] * back[0]}, rl = len3(r);
     if (rl < 1e-5f) return 1e9f;
     for (int i = 0; i < 3; i++) r[i] /= rl;
     float u[3] = {back[1] * r[2] - back[2] * r[1], back[2] * r[0] - back[0] * r[2], back[0] * r[1] - back[1] * r[0]};
     const float *m = c - 12, *rows[3] = {r, u, back};
-    float worst = 0;
+    float worst = 0, eye[3] = {0, 0, 0};
     for (int k = 0; k < 3; k++) {
-        float t = -(rows[k][0] * g_camset.pos[0] + rows[k][1] * g_camset.pos[1] + rows[k][2] * g_camset.pos[2]);
+        float t = -(rows[k][0] * P[0] + rows[k][1] * P[1] + rows[k][2] * P[2]);
         for (int j = 0; j < 3; j++) worst = fmaxf(worst, fabsf(m[4 * k + j] - rows[k][j]));
-        worst = fmaxf(worst, fabsf(m[4 * k + 3] - t) * 0.1f);  // (translation in world units: the 2e-3 test = 2 cm)
+        if (old_t) worst = fmaxf(worst, fabsf(m[4 * k + 3] - t) * 0.1f);
+        for (int j = 0; j < 3; j++) eye[j] -= m[4 * k + j] * m[4 * k + 3];
+    }
+    if (!old_t) {
+        float de[3] = {eye[0] - P[0], eye[1] - P[1], eye[2] - P[2]};
+        worst = fmaxf(worst, len3(de) * 0.1f);  // (the eye in world units: the 2e-3 test = 2 cm)
     }
     return worst;
 }
+static int g_cam_oldtest = -1;  // SAVAGEWIND_LINK_CAM_OLDTEST=1: the old translation test decides again (before / after runs)
+static float cam_mtx_miss_of(const float *c, const float *P, const float *A, const float *U) {
+    if (g_cam_oldtest < 0) g_cam_oldtest = env_int("SAVAGEWIND_LINK_CAM_OLDTEST", 0) != 0;
+    return cam_mtx_miss_of2(c, P, A, U, g_cam_oldtest);
+}
+static float cam_mtx_miss(const float *c) { return cam_mtx_miss_of(c, g_camset.pos, g_camset.at, g_camset.up); }
 static void cam_override_probe(void) {
     if (!g_camset.on || !g_camp.wrote || *(volatile uint32_t *)(uintptr_t)PAUSE_STATE) return;
     g_camp.wrote = false;
@@ -4078,6 +4104,17 @@ static void cam_override_probe(void) {
     const float *c = (const float *)(uintptr_t)g_cam;
     float d[3] = {c[0] - g_camset.pos[0], c[1] - g_camset.pos[1], c[2] - g_camset.pos[2]}, mm = cam_mtx_miss(c);
     bool kept = mm < 2e-3f;
+    {  // (kh2-lockview-lost) the old test counted: frames it called lost while the eye test keeps them; a real miss logged with what differs
+        float mo = cam_mtx_miss_of2(c, g_camset.pos, g_camset.at, g_camset.up, true);
+        if (mo >= 2e-3f && kept && !(g_camp.oldonly++ % 600))
+            LOG("[linkpos] kh2-lockview-lost: old matrix test would miss (%.4f), the eye test keeps it (%.4f): %u such frames\n", mo, mm, g_camp.oldonly);
+        static uint32_t nmiss;
+        if (!kept && !g_camp.lost_run && nmiss++ < 40) {
+            float da[3] = {c[3] - g_camset.at[0], c[4] - g_camset.at[1], c[5] - g_camset.at[2]};
+            LOG("[linkpos] camera override miss %.4f (old test %.4f): struct at off ours %.4f u, matrix vs the struct's own pos / at / up %.4f\n", mm, mo, len3(da),
+                cam_mtx_miss_of(c, c, c + 3, c + 6));
+        }
+    }
     if (kept) g_camp.kept++, g_camp.keep_run++, g_camp.lost_run = 0;
     else g_camp.lost++, g_camp.lost_run++, g_camp.keep_run = 0;
     int st = g_camp.keep_run >= 3 ? 2 : g_camp.lost_run >= 30 ? 3 : g_camp.state;
