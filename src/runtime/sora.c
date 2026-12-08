@@ -2386,6 +2386,7 @@ static void live_give(const char *arg) {
 #define BTN_THROW (1ull << 7)  // (s261 wthrow) Switch R = the pad's R1: BotW's weapon throw (hold = ready, let go = throw)
 static volatile int32_t g_rx_raw, g_ry_raw, g_cam_rx;
 static volatile int g_eat_rx;
+static volatile int g_eat_ry;  // (kh2-lockview: the right stick y is the lock camera's zoom, BotW must not tilt)
 static volatile int g_eat_zr;  // (s44: locked with `set flick 0`, ZR is KH2's R2 switch modifier - BotW would draw the bow)
 
 // (s78) the KH2 pause menu (camp): runtime/sora_camp.h. pad_tap raises the + request and, while it is up, eats the pad.
@@ -2453,6 +2454,7 @@ static void pad_tap(uint64_t *b, int32_t *lx, int32_t *ly, int32_t *rx, int32_t 
         g_held = *b, g_lx = 0, g_ly = 0;
     }
     if (g_eat_rx) *rx = 0;
+    if (g_eat_ry) *ry = 0;  // (kh2-lockview: y = the lock camera's zoom)
     if (sm_fps_eat_rs()) *rx = 0, *ry = 0;  // (s137 fps: g_rx_raw / g_ry_raw above keep the real stick for the FPS camera)
     if (g_eat_zr) *b &= ~BTN_R2;
     if (g_cam_rx) *rx = clamp_axis(*rx + g_cam_rx);
@@ -3016,7 +3018,7 @@ static struct {
 static void lock_release(const char *why) {
     if (g_lock.locked) sora_sfx_event("lock_off", 1), LOG("[sora] lock-on released (%s)\n", why);
     g_lock.actor = 0, g_lock.timer = 0, g_lock.locked = false;
-    g_eat_rx = 0, g_eat_zr = 0, g_cam_rx = 0;  // (the lock-on camera lets go of the right stick and ZR)
+    g_eat_rx = 0, g_eat_zr = 0, g_cam_rx = 0, g_eat_ry = 0;  // (the lock-on camera lets go of the right stick and ZR)
 }
 
 // re:0x3DD280 + re:0x3DCD70 each frame (TSR 3.2): a gone / dead target is dropped, a LOCK past LockOnReleaseRange
@@ -3097,6 +3099,23 @@ static int g_follow = 1;          // live "set follow 0/1" (s47 user: KH2's lock
 static float g_follow_gain = 1.0f;  // live "set fgain <x10>": full stick at 1/gain rad while following
 static float g_follow_dead = 3;     // deg
 
+// (kh2-lockview) KH2's lock camera itself, not BotW's camera nudged (notes/specs/audit/B-lockon-extras.md, B-lockcam-kh2.md;
+// KH2 FM Steam exe sha1 2548F119...): while locked the DLL builds the view every frame and writes it with the exe's
+// linkpos_camera_set (the FPS Mode camera write). Off by default: SAVAGEWIND_SORA_KH2_LOCKVIEW=1 / live "set kh2lockview 1".
+// It takes over lockcam_tick's camera part (swing / follow / turn); lockcam_tick still does the R2 + flick switch.
+static int g_kh2_lockview = 0;
+static struct {
+    bool on, failed, out, said_noexe;   // on: the override is ours; failed: LOST this lock (BotW's camera kept); out: blending back
+    float yaw, want, d;                 // KH2 cam +0x5C yaw / +0x60 wanted yaw (BotW atan2(fx, fz) of the camera forward), +0x58 distance (KH cm)
+    float ls[3], es[3];                 // smoothed look-at / eye (BotW units)
+    float out_t, post;                  // KH frames into the blend back; diag frames left after it
+    uint64_t lock_actor;
+    void (*set)(bool, const float *, const float *, const float *);
+    int (*state)(void);
+    bool (*botw)(float *, float *);
+} LV;
+static bool lv_owns(void) { return g_kh2_lockview && !LV.failed && LV.on && !LV.out; }
+
 static void lockcam_tick(const Target *t, int n, const float p[3], float to_u, uint64_t held) {
     const Target *lk = g_targets_on && g_lock.locked ? target_of(t, n, g_lock.actor) : NULL;
     float rx = kh_axis(g_rx_raw), ry = kh_axis(g_ry_raw);
@@ -3104,9 +3123,10 @@ static void lockcam_tick(const Target *t, int n, const float p[3], float to_u, u
     bool flicked = flick && flick != g_lc.flick;
     g_lc.flick = flick;
     // (R2 held: the stick is the switch, not a camera turn - else each flick frame dropped the swing and re-logged it)
-    g_eat_rx = lk && (g_flick || (held & BTN_R2)), g_eat_zr = lk && !g_flick;
+    int fl = g_flick && !(g_kh2_lockview && !LV.failed);  // (kh2lockview: only R2 + flick switches)
+    g_eat_rx = lk && (fl || (held & BTN_R2)), g_eat_zr = lk && !fl;
     if (!lk) { g_lc.on = g_lc.prev_ok = false, g_cam_rx = 0; return; }
-    if (flicked && (g_flick || (held & BTN_R2))) {
+    if (flicked && (fl || (held & BTN_R2))) {
         const Target *nx = target_switch(t, n, lk, flick > 0 ? -1.0f : 1.0f);
         if (nx) {
             LOG("[sora] lock-on switch %s -> %llx (%.0f cm surface)\n", flick > 0 ? "right" : "left",
@@ -3120,6 +3140,7 @@ static void lockcam_tick(const Target *t, int n, const float p[3], float to_u, u
                 flick > 0 ? "right" : "left", n, nd);
         }
     } else if (!g_eat_rx && fabsf(rx) > 0.2f) g_lc.on = false;  // (his own camera turn: KH2 sets the wanted yaw to it)
+    if (lv_owns()) { g_lc.on = g_lc.prev_ok = false; return; }  // (kh2-lockview owns the camera: lockview_tick)
     float f[2];
     if (!g_lockcam || !linkpos_camera_fwd(f)) { g_lc.on = g_lc.prev_ok = false, g_cam_rx = 0; return; }
     float tw[3] = {p[0] + lk->d[0] * to_u, p[1] - lk->dy * to_u, p[2] + lk->d[1] * to_u};
@@ -3146,6 +3167,141 @@ static void lockcam_tick(const Target *t, int n, const float p[3], float to_u, u
     }
     float a = -err * g_cam_gain;
     g_cam_rx = (int32_t)lroundf((a > 1 ? 1 : a < -1 ? -1 : a) * 32767);
+}
+
+// (kh2-lockview) KH2 numbers, KH cm / KH frames (60 Hz), scaled by to_u and kh:
+//   base B = Sora's feet + 170 up (re:0x5B22F4); look-at L = B + 0.3 (T - B), T = the target's centre (re:0x176EC0, re:0x623A28;
+//   KH2 takes the target's camera part, GUESS: the centre is close enough), L = B when T is > 300 away and steeply above
+//   (y part > 0.5: re:0x623BF8 / re:0x623A4C); eye = B - forward(yaw) x d, height feet + 20 + (d - 250)^2 x 0.008 (re:0x164520,
+//   table re:0x718C00 row 0: default 380, min 250, max 500, k 0.008); yaw eases to the wanted yaw <= 10 deg a frame (re:0x718BE4);
+//   off-screen side = wanted yaw toward the target +-20 deg (re:0x5B22EC); target / chest under the screen = d - 2 a frame each
+//   (re:0x623B18), else (both close) back to 380 at 1 a frame (re:0x164290); right stick x = 3 deg a frame (re:0x71A470) and the
+//   wanted yaw with it (kept after release), y = 8 cm a frame zoom (re:0x623BAC); springs on eye 0.07 / look-at 0.10 a frame
+//   (re:0x165700, speed term left out: GUESS); wall = ray B -> eye, eye at the hit + 5 cm (re:0x164940, re:0x623B98).
+// The start springs from BotW's own view (no snap; KH2's 30-frame blend re:0x164870 is GUESS-level anyway); BotW's camera
+// keeps running under ours and is steered to our yaw with the right stick x (pad_tap), so the blend back on release is short.
+static float g_lv_look = 0.3f, g_lv_k_eye = 0.07f, g_lv_k_at = 0.10f, g_lv_out_frames = 20;
+static int g_lv_xsign = 1, g_lv_ysign = 1, g_lv_bsign = 1;  // (bsign: the steer of BotW's own camera, live 'set lvbsign -1')
+static float g_lv_byaw = 999;  // live "set lvxsign -1" / "set lvysign -1": GUESS directions (y: stick up = closer)
+static float lv_len(const float v[3]) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+static void lv_spring(float s[3], const float t[3], float k, float kh) {
+    float a = 1 - powf(1 - k, kh);
+    for (int i = 0; i < 3; i++) s[i] += (t[i] - s[i]) * a;
+}
+static bool sm_fps_busy(void);
+static void lv_off(const char *why) {
+    if (LV.on && LV.set) LV.set(false, NULL, NULL, NULL);
+    if (LV.on) LOG("[sora] kh2lockview: off (%s)\n", why);
+    LV.on = LV.out = false, g_eat_ry = 0;
+}
+static void lockview_tick(const Target *t, int n, const float p[3], float to_u, float kh) {
+    static bool looked;
+    if (!looked) {
+        looked = true;
+        HMODULE ex = GetModuleHandleA(NULL);
+        LV.set = (void (*)(bool, const float *, const float *, const float *))(void *)GetProcAddress(ex, "linkpos_camera_set");
+        LV.state = (int (*)(void))(void *)GetProcAddress(ex, "linkpos_camera_override_state");
+        LV.botw = (bool (*)(float *, float *))(void *)GetProcAddress(ex, "linkpos_camera_botw");
+    }
+    const Target *lk = g_targets_on && g_lock.locked ? target_of(t, n, g_lock.actor) : NULL;
+    if (!lk || LV.lock_actor != (lk ? g_lock.actor : 0)) {  // (a new lock or a switch: a failed override gets another try on a new lock only)
+        if (!lk || !LV.lock_actor) LV.failed = false;
+        LV.lock_actor = lk ? g_lock.actor : 0;
+    }
+    if (!g_kh2_lockview || sm_fps_busy() || g_link_rides) { if (LV.on) lv_off(!g_kh2_lockview ? "setting off" : sm_fps_busy() ? "FPS Mode" : "riding"); return; }
+    if (!LV.set || !LV.state) {
+        if (!LV.said_noexe) LV.said_noexe = true, LOG("[sora] kh2lockview: the exe has no linkpos_camera_set: BotW's camera stays\n");
+        return;
+    }
+    float bp[3], ba[3];
+    bool have_botw = LV.botw && LV.botw(bp, ba);
+    if (!lk || LV.failed) {  // blend back to BotW's camera, then hand it over
+        if (!LV.on) {  // (diag: BotW's camera for 1 s after the hand-back: does it carry on from our view or jump back?)
+            if (LV.post > 0) {
+                float q[2];
+                LV.post -= kh;
+                if (((int)LV.post % 6) == 0 && linkpos_camera_fwd(q)) LOG("[sora] kh2lockview: after hand-back, BotW yaw %.1f deg (ours was %.1f)\n", atan2f(q[0], q[1]) * 180 / PI, LV.yaw * 180 / PI);
+            }
+            return;
+        }
+        if (!LV.out) LV.out = true, LV.out_t = 0, g_eat_ry = 0, LOG("[sora] kh2lockview: lock ended, blending back to BotW's camera\n");
+        LV.out_t += kh;
+        if (!have_botw || LV.out_t >= g_lv_out_frames) { lv_off(have_botw ? "blend back done" : "BotW's own view not seen: handed over at once"); LV.post = 60; return; }
+        float w = 0.25f;  // (~10 frames to settle; GUESS, KH2's own release blend not read)
+        lv_spring(LV.es, bp, w, kh), lv_spring(LV.ls, ba, w, kh);
+        float up[3] = {0, 1, 0};
+        LV.set(true, LV.es, LV.ls, up);
+        return;
+    }
+    float B[3] = {p[0], p[1] + 170 * to_u, p[2]};
+    float T[3] = {p[0] + lk->d[0] * to_u, p[1] - lk->dy * to_u, p[2] + lk->d[1] * to_u};
+    if (!LV.on || LV.out) {  // start: from BotW's view (or carry on from the blend back)
+        float cp[3], ca[3];
+        if (LV.out) memcpy(cp, LV.es, 12), memcpy(ca, LV.ls, 12);
+        else if (!have_botw) return;  // (no camera found yet)
+        else memcpy(cp, bp, 12), memcpy(ca, ba, 12);
+        float fx = ca[0] - cp[0], fz = ca[2] - cp[2];
+        LV.yaw = LV.want = atan2f(fx, fz), LV.d = 380;
+        memcpy(LV.es, cp, 12), memcpy(LV.ls, ca, 12);
+        LOG("[sora] kh2lockview: on (target %llx, yaw %.0f deg, %s)\n", (unsigned long long)g_lock.actor, LV.yaw * 180 / PI, LV.out ? "back from the blend" : "from BotW's view");
+        LV.on = true, LV.out = false;
+    }
+    // the stick (the raw values pad_tap saw; BotW gets neither while this runs)
+    bool r2 = (g_held & BTN_R2) != 0;
+    float sx = r2 ? 0 : kh_axis(g_rx_raw), sy = kh_axis(g_ry_raw);
+    if (sx) LV.yaw = LV.want = wrap(LV.yaw - g_lv_xsign * sx * 0.05235988f * kh);  // (re:0x71A470: +-3 deg a frame; BotW: +rx = a smaller atan2)
+    if (sy) LV.d -= g_lv_ysign * sy * 8 * kh;
+    // look-at
+    float v[3] = {T[0] - B[0], T[1] - B[1], T[2] - B[2]}, vl = lv_len(v);
+    bool high = vl > 300 * to_u && v[1] / vl > 0.5f;
+    float L[3];
+    for (int i = 0; i < 3; i++) L[i] = high ? B[i] : B[i] + g_lv_look * v[i];
+    // the screen rect (our camera of the last frame): swing / zoom
+    float chest[3] = {p[0], p[1] + 100 * to_u, p[2]};
+    int u1 = cam_classify(T), u2 = cam_classify(chest);
+    if (u1 < 0) u1 = 0;
+    if (u2 < 0) u2 = 0;
+    if (!high && !sx && ((u1 | u2) & 12)) {
+        int u = (u1 & 12) ? u1 : u2;
+        float w = wrap(atan2f(lk->d[0], lk->d[1]) + (u & 4 ? 0.3490658f : -0.3490658f));
+        if (fabsf(wrap(w - LV.want)) > 1 * PI / 180) LOG("[sora] kh2lockview: swing (target 0x%x, chest 0x%x) -> %.0f deg\n", u1, u2, w * 180 / PI);
+        LV.want = w;
+    }
+    int below = ((u1 & 3) == 2) + ((u2 & 3) == 2);
+    if (below) LV.d -= 2 * below * kh;
+    else if (!sy && (vl <= 300 * to_u || !high)) LV.d += fmaxf(-kh, fminf(kh, 380 - LV.d));
+    LV.d = LV.d < 250 ? 250 : LV.d > 500 ? 500 : LV.d;
+    float e = wrap(LV.want - LV.yaw), mx = 0.1745329f * kh;
+    LV.yaw = wrap(LV.yaw + (e > mx ? mx : e < -mx ? -mx : e));
+    // eye
+    float h = 20 + (LV.d - 250) * (LV.d - 250) * 0.008f;
+    float E[3] = {B[0] - sinf(LV.yaw) * LV.d * to_u, p[1] + h * to_u, B[2] - cosf(LV.yaw) * LV.d * to_u};
+    float hit[3], nr[3];
+    if (linkpos_raycast(B, E, hit, nr))
+        for (int i = 0; i < 3; i++) E[i] = hit[i] + nr[i] * 5 * to_u;
+    lv_spring(LV.es, E, g_lv_k_eye, kh), lv_spring(LV.ls, L, g_lv_k_at, kh);
+    float up[3] = {0, 1, 0};
+    LV.set(true, LV.es, LV.ls, up);
+    int st = LV.state();
+    static int st_said = -1;
+    if (st != st_said) st_said = st, LOG("[sora] kh2lockview: override state %d (%s)\n", st, st == 2 ? "kept" : st == 3 ? "LOST" : st == 1 ? "written" : "off");
+    if (st == 3) {  // BotW rewrites it after us: give the camera back for this lock, the old lockcam path runs again
+        LV.failed = true, LV.set(false, NULL, NULL, NULL), LV.on = false, g_eat_ry = 0;
+        LOG("[sora] kh2lockview: override LOST, BotW's camera for the rest of this lock\n");
+        return;
+    }
+    // BotW's own camera follows our yaw (right stick x into its camera), so its view is close when the lock ends
+    g_eat_rx = 1, g_eat_ry = 1;
+    if (have_botw) {
+        float byaw = atan2f(ba[0] - bp[0], ba[2] - bp[2]), cyaw = atan2f(LV.ls[0] - LV.es[0], LV.ls[2] - LV.es[2]);
+        float a = -g_lv_bsign * wrap(cyaw - byaw) * g_cam_gain;
+        g_lv_byaw = byaw;
+        g_cam_rx = (int32_t)lroundf((a > 1 ? 1 : a < -1 ? -1 : a) * 32767);
+    } else g_cam_rx = 0;
+    static uint64_t said_at;
+    uint64_t now = vk_frame_counter();
+    if (now - said_at >= 120) said_at = now, LOG("[sora] kh2lockview: yaw %.0f want %.0f d %.0f, eye %.2f %.2f %.2f at %.2f %.2f %.2f, BotW yaw %s %.0f\n",
+        LV.yaw * 180 / PI, LV.want * 180 / PI, LV.d, LV.es[0], LV.es[1], LV.es[2], LV.ls[0], LV.ls[1], LV.ls[2], have_botw ? "seen" : "not seen", g_lv_byaw * 180 / PI);
 }
 
 // ------------------------------------------------------------------ Type 1 / 2 marks (re:0x4029F0 + re:0x4027F0)
@@ -6893,6 +7049,11 @@ static void live_poll(const float p[3], uint64_t present) {
             else if (dream_live_set(key, v)) {}  // (s54 dream: dream / giveup / dreamui / dreamauto / dreamgu / dreamwait)
             else if (ah_live_set(key, v)) {}  // (s55 airhold: ah / ahlog / ahhop / ahblow / ahheld / ahhoph / ahthr / ahvmax / ahair)
             else if (!strcmp(key, "flick")) g_flick = v != 0;
+            else if (!strcmp(key, "kh2lockview")) g_kh2_lockview = v != 0, LOG("[sora] kh2lockview %d\n", g_kh2_lockview);
+            else if (!strcmp(key, "lvxsign")) g_lv_xsign = v < 0 ? -1 : 1, LOG("[sora] lvxsign %d\n", g_lv_xsign);
+            else if (!strcmp(key, "lvysign")) g_lv_ysign = v < 0 ? -1 : 1, LOG("[sora] lvysign %d\n", g_lv_ysign);
+            else if (!strcmp(key, "lvbsign")) g_lv_bsign = v < 0 ? -1 : 1, LOG("[sora] lvbsign %d\n", g_lv_bsign);
+            else if (!strcmp(key, "lvlook")) g_lv_look = v / 100.0f, LOG("[sora] lvlook %.2f\n", g_lv_look);
             else if (!strcmp(key, "lockcam")) g_lockcam = v != 0;
             else if (!strcmp(key, "camgain")) g_cam_gain = v / 10.0f;
             else if (!strcmp(key, "camlead")) g_cam_lead = (float)v;
@@ -8338,6 +8499,7 @@ static void sora_mod_frame_body(void) {
         g_adblock = g_adblock < 0 ? 0 : g_adblock > 2 ? 2 : g_adblock;
         if (g_adblock) LOG("[sora] adblock %d: the Aerial Dodge %s\n", g_adblock, g_adblock == 2 ? "deflects hits (Link's shield parry)" : "blocks hits");
         g_lock_botw = env_f("SAVAGEWIND_SORA_LOCK_BOTW", (float)g_lock_botw) != 0;
+        g_kh2_lockview = env_f("SAVAGEWIND_SORA_KH2_LOCKVIEW", (float)g_kh2_lockview) != 0;
         if (g_lock_botw) LOG("[sora] lockbotw on: R1 lock-on reach per enemy type as in BotW (20 m for most)\n");
         {
             int lp = (int)env_f("SAVAGEWIND_SORA_LOCKPT", (float)g_lockpt);
@@ -9648,6 +9810,7 @@ static void sora_mod_frame_body(void) {
     bs_tick(tg, ntg, kh);  // (s259 bstance: battle stance on / off, before this frame's idle / walk / run pick)
     lock_tick(tg, ntg, kh, bits, S.face, r1 && g_targets_on && !sm_fps_busy());  // (s137 review S2: no R1 lock in FPS Mode, its R1 cycles targets)
     if (!sm_fps_busy()) lockcam_tick(tg, ntg, p, to_u, held);
+    lockview_tick(tg, ntg, p, to_u, kh);  // (kh2-lockview: after lockcam_tick, it owns the camera part while on)
     {  // the KH2 icon on the block's target (yellow AUTO, blue-white R1 LOCK): the enemy's origin (its centre minus half the hit height) + 1 u
         const Target *lk = g_targets_on && g_lock.actor ? target_of(tg, ntg, g_lock.actor) : NULL;
         // (s65) no aim target within 300: the icon alone may still show one out to g_icon_range (yellow, not aimed at)
