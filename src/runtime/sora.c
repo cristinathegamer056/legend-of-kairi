@@ -6231,16 +6231,17 @@ static float g_wo_floor_cm = 50.0f;
 // Test 2 (user: "still happening sometimes when running"): with a flat 15 cm reach the 15 walking dips (floor -3..9 cm)
 // were held, but 5 while running walked off with the floor 15.5 / 16.5 / 37.4 / 39.9 / 65.6 cm under the feet (normals
 // 0.92-0.99: gentle ground, the body propped above the centre ray's floor), each a 8-19 KH frame Fall + Land.
-// SAVAGEWIND_SORA_KH2_WOFLOOR=1 / live "set kh2wofloor 1" (default off), live "set wowalkcm <cm>", "set wowalkk <x100>".
+// On by default (played in game: "its doing fine now"); off: SAVAGEWIND_SORA_KH2_WOFLOOR=0 / live "set kh2wofloor 0";
+// live "set wowalkcm <cm>", "set wowalkk <x100>".
 // Needs woguard >= 1.
-static int g_wo_walk = 0;
+static int g_wo_walk = 1;
 static float g_wo_walk_cm = 50.0f, g_wo_walk_k = 2.4f;
-// (kh2-wocarry) user: "Sora floats for a bit in the air when walking off ledges". wotrace (repro-logs/ledgeL1.log): no
+// (kh2-wocarry) user: "Sora floats for a bit in the air when walking off ledges". wotrace (live "set wotrace 1"): no
 // auto jump by Link; the body already sank 6-7 cm a present down the hill, then the walk-off's fall started at rest
 // (fall_start(0)) and the drop went to 0.0-0.4 cm a present for ~16 KH frames = the float. On: the fall starts at the
 // body's last downward speed (at most KH_FALL_MAX). GUESS: KH2's own walk-off start speed not read from the exe.
-// SAVAGEWIND_SORA_KH2_WOCARRY=1 / live "set kh2wocarry 0/1" (default off).
-static int g_wo_carry = 0;
+// On by default (played in game); off: SAVAGEWIND_SORA_KH2_WOCARRY=0 / live "set kh2wocarry 0".
+static int g_wo_carry = 1;
 // (ledgeslope) the ledge hold below first asks walkoff_floor: floor within g_wo_floor_cm under the feet = a steep slope,
 // not an edge -> no hold; the walk-off guard keeps him grounded instead (snap down at most FallMax per KH frame) and the
 // swing's root move goes on. User report (epictest log): on a ~44 deg mountain slope a finisher (motion 161) following a
