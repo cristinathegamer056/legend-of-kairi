@@ -388,6 +388,7 @@ static struct {
     float clock;            // KH frames in the current motion (for the renderer; no motion data yet)
     float face;             // facing, rad: direction (sin, cos) in BotW (x, z)
     float vel[2];           // horizontal velocity, cm/frame (the air / walk-off carry)
+    float t0;               // (kh2-wocarry) KH frames of fall already behind the arc's start: its first speed = KH_G x t0
     float hvel[2];          // the jump's take-off velocity (dir * speed at the press)
     float takeoff;          // KH frames until the jump trigger (> 0: the jump motion is winding up on the ground)
     float air, jh, apex, base;  // the arc: time in it, height, apex time, base height (cm, absolute)
@@ -731,6 +732,8 @@ static int g_bt_jump = 1;  /* (s288: Claude tested it in game for the user: R2 +
 // (s288 port) a controls change: with btjump / bowjump on, Triangle while aiming is no longer BotW's A (pick up / talk / open).
 static int g_bow_jump = 1;  /* (s288: Claude tested it in game for the user: R2 + Triangle jumped; default ON) */
 static int g_bowmimic = 1;   // (s250) live "set bowmimic 0 / 1": while ZR draws Link's bow, Sora takes Link's pose (default 1 since s251: the user verified it, "mimics links pose good")
+static int g_wotrace;        // (wotrace diag) live "set wotrace 1": per-frame height + Link state dumped around each walk-off
+static bool g_wot_req;       // (wotrace) the walk-off asks for the dump
 static int g_bowlog;         // (s250 diag) live "set bowlog 1": log Link's state word + the held buttons at each change
 static int g_rootyaw = 1;    // (s250: default ON, the user verified the finisher spin in game; set rootyaw 0 = off)
 static float mot_root_yaw(const Mot *m, float t) {  // linear between the baked frames
@@ -2545,7 +2548,7 @@ static float wrap(float a) {
 
 // ------------------------------------------------------------------ ACTION_JUMP (re:0x3CBB00 / 0x3CBC30 / 0x3CB360)
 static void arc(float h) {
-    S.air = 0, S.jh = h, S.apex = sqrtf(2 * h / KH_G), S.ceiling = false, S.req_set = false;
+    S.air = 0, S.jh = h, S.apex = sqrtf(2 * h / KH_G), S.ceiling = false, S.req_set = false, S.t0 = 0;
 }
 
 static void enter_jump(float z_up, bool set_vel) {  // re:0x3CBD30: the base is the height Sora is at now
@@ -2564,8 +2567,8 @@ static void fall_start(float h, float z_up) {  // a jump arc of height h from he
 
 static float arc_at(float air) {
     if (S.apex <= air) {
-        float t = air - S.apex;
-        return S.base + S.jh - KH_G * t * t * 0.5f;
+        float t = air - S.apex + S.t0;  // (kh2-wocarry: t0 = the fall's head start; the arc still starts at base + jh)
+        return S.base + S.jh - KH_G * (t * t - S.t0 * S.t0) * 0.5f;
     }
     float f = S.apex > 0 ? air / S.apex : air;
     return S.base + S.jh * sinf(sinf(f * PI * 0.5f) * PI * 0.5f);
@@ -6232,6 +6235,12 @@ static float g_wo_floor_cm = 50.0f;
 // Needs woguard >= 1.
 static int g_wo_walk = 0;
 static float g_wo_walk_cm = 50.0f, g_wo_walk_k = 2.4f;
+// (kh2-wocarry) user: "Sora floats for a bit in the air when walking off ledges". wotrace (repro-logs/ledgeL1.log): no
+// auto jump by Link; the body already sank 6-7 cm a present down the hill, then the walk-off's fall started at rest
+// (fall_start(0)) and the drop went to 0.0-0.4 cm a present for ~16 KH frames = the float. On: the fall starts at the
+// body's last downward speed (at most KH_FALL_MAX). GUESS: KH2's own walk-off start speed not read from the exe.
+// SAVAGEWIND_SORA_KH2_WOCARRY=1 / live "set kh2wocarry 0/1" (default off).
+static int g_wo_carry = 0;
 // (ledgeslope) the ledge hold below first asks walkoff_floor: floor within g_wo_floor_cm under the feet = a steep slope,
 // not an edge -> no hold; the walk-off guard keeps him grounded instead (snap down at most FallMax per KH frame) and the
 // swing's root move goes on. User report (epictest log): on a ~44 deg mountain slope a finisher (motion 161) following a
@@ -6582,6 +6591,7 @@ static void live_poll(const float p[3], uint64_t present) {
             else if (!strcmp(key, "firespkey")) g_fire_spk_y[1] = v / 100.0f;
             else if (!strcmp(key, "wofloor")) g_wo_floor_cm = (float)v;
             else if (!strcmp(key, "woguard")) g_wo_guard = v;
+            else if (!strcmp(key, "kh2wocarry")) g_wo_carry = v != 0, LOG("[sora] kh2-wocarry: %s\n", g_wo_carry ? "on" : "off");
             else if (!strcmp(key, "kh2wofloor")) g_wo_walk = v != 0, LOG("[sora] kh2-walkoff-floor: %s\n", g_wo_walk ? "on" : "off");
             else if (!strcmp(key, "wowalkcm")) g_wo_walk_cm = (float)v;
             else if (!strcmp(key, "wowalkk")) g_wo_walk_k = v / 100.0f;
@@ -6656,6 +6666,7 @@ static void live_poll(const float p[3], uint64_t present) {
             else if (!strcmp(key, "bigair")) g_big_air = v != 0, LOG("[sora] bigair %d\n", g_big_air);
             else if (!strcmp(key, "rootyaw")) g_rootyaw = v != 0, LOG("[sora] rootyaw %d: %s\n", g_rootyaw, g_rootyaw ? "the body + blade turn by KH2's root yaw curve (finishers spin)" : "root yaw not drawn (old)");  // (s247)
             else if (!strcmp(key, "bowlog")) g_bowlog = v != 0;  // (s250 diag)
+            else if (!strcmp(key, "wotrace")) g_wotrace = v != 0, LOG("[wotrace] %s\n", g_wotrace ? "on" : "off");  // (wotrace diag)
             else if (!strcmp(key, "bowtorch")) g_bowtorch = v != 0, g_bt_hand = g_bt_hand && g_bowtorch, LOG("[bowtorch] bowtorch %d (%s)\n", g_bowtorch, g_bowtorch ? "the torch in the bow mode is drawn on Sora's hand" : "off");  // (the torch in the bow mode, drawn on Sora's hand)
             else if (!strcmp(key, "bowtorchd")) g_bt_dist = v / 100.0f;
             else if (!strcmp(key, "bowjump")) g_bow_jump = v != 0, LOG("[sora] live: bowjump %d\n", g_bow_jump);  // (bowjump)
@@ -8325,6 +8336,8 @@ static void sora_mod_frame_body(void) {
         if (g_air_noride) LOG("[sora] airnoride on: no ground carry while Sora is in the air\n");
         g_ledge_slope = env_f("SAVAGEWIND_SORA_LEDGE_SLOPE", (float)g_ledge_slope) != 0;
         if (g_ledge_slope) LOG("[sora] ledgeslope on: no ledge hold where the floor is in reach (a slope)\n");
+        g_wo_carry = env_f("SAVAGEWIND_SORA_KH2_WOCARRY", (float)g_wo_carry) != 0;  // (kh2-wocarry)
+        if (g_wo_carry) LOG("[sora] kh2-wocarry on: a walk-off's fall starts at the body's downward speed\n");
         g_wo_walk = env_f("SAVAGEWIND_SORA_KH2_WOFLOOR", (float)g_wo_walk) != 0;  // (kh2-walkoff-floor)
         if (g_wo_walk) LOG("[sora] kh2-walkoff-floor on: a drop with a floor within %.0f cm + %.1f x the move is no walk-off\n", g_wo_walk_cm, g_wo_walk_k);
         g_air_ceil = env_f("SAVAGEWIND_SORA_AIR_CEIL", (float)g_air_ceil) != 0;
@@ -9585,13 +9598,42 @@ static void sora_mod_frame_body(void) {
         } else if (++S.air_frames >= 2) {  // walk-off: the last move carries on (at most 8 cm/frame), Fall from here
             float v = sqrtf(S.vel[0] * S.vel[0] + S.vel[1] * S.vel[1]);
             if (v > KH_WALKOFF_MAX) S.vel[0] *= KH_WALKOFF_MAX / v, S.vel[1] *= KH_WALKOFF_MAX / v;
+            float sink = kh > 0 ? (S.ground_z - z_up) / kh : 0;  // (kh2-wocarry: cm a KH frame down, from last frame's height)
             fall_start(0, z_up);
+            if (g_wo_carry && sink > 0) {
+                if (sink > KH_FALL_MAX) sink = KH_FALL_MAX;
+                S.t0 = sink / KH_G;
+                LOG("[sora] kh2-wocarry: the fall starts at %.1f cm/frame down\n", sink);
+            }
             S.special = SP_NONE;
             fall_motion(16);
             LOG("[sora] walk-off (%s) at %.3f %.3f %.3f\n", st == LINK_AIR ? "air state" : "dropping", p[0], p[1], p[2]);
             if (walk) LOG("[sora] kh2-walkoff-floor: no floor within %.1f cm (move %.1f cm)\n", reach, shove);
+            g_wot_req = true;
         }
     } else S.air_frames = 0;
+    if (g_wotrace) {  // (wotrace diag) user: "running off the edge triggers Link's auto jump -> Sora floats a bit". The last
+        // WOT_N frames are kept and dumped at a walk-off, then WOT_TAIL more: does Link's body rise (d > 0) before the drop?
+        // z = Link's body height (cm), ground = S.ground_z (follows z on every grounded frame), st / sw = Link's state.
+#define WOT_N 40
+#define WOT_TAIL 20
+        static char ring[WOT_N][176];
+        static int head, n, tail;
+        char line[176];
+        snprintf(line, sizeof line, "[wotrace] z %.1f ground %.1f d %+.1f move %.1f st %d sw %#x act %d motion %d airf %d%s",
+                 z_up, S.ground_z, z_up - S.ground_z, shove, st, sw_now, S.act, S.motion, S.air_frames, dropping ? " DROP" : "");
+        if (g_wot_req) {
+            g_wot_req = false;
+            LOG("[wotrace] walk-off: last %d frames (oldest first)\n", n);
+            for (int i = 0; i < n; i++) LOG("%s\n", ring[(head - n + i + WOT_N) % WOT_N]);
+            LOG("%s (walk-off frame)\n", line);
+            n = 0, tail = WOT_TAIL;
+        } else if (tail > 0) {
+            LOG("%s (+%d)\n", line, WOT_TAIL - tail + 1), tail--;
+        } else {
+            memcpy(ring[head], line, sizeof line), head = (head + 1) % WOT_N, n += n < WOT_N;
+        }
+    } else g_wot_req = false;
 
     // 2. the motion clock: an attack's / the roll's root move over (old, new], motion ends and loops; the jump
     //    motion's frame trigger starts ACTION_JUMP
