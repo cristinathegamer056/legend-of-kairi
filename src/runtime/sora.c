@@ -6223,11 +6223,15 @@ static float g_wo_floor_cm = 50.0f;
 // while walking on gentle slopes (no swing, no enemy near), each landing again after 0-2 KH frames with peak +0.0 cm and
 // the floor ray 0-2.5 cm under the feet. Small steps give `dropping` a tight allowance (WALKOFF_DROP + 1.2 x the move)
 // and woguard 1 asks for the floor only while swinging / with an enemy near, so the slope's dip read as an edge.
-// On: every other drop also asks for a floor, within the short g_wo_walk_cm (a real step down or ledge still walks off
-// as before) and he stays grounded on one. SAVAGEWIND_SORA_KH2_WOFLOOR=1 / live "set kh2wofloor 1" (default off),
-// live "set wowalkcm <cm>". Needs woguard >= 1.
+// On: every other drop also asks for a floor, within g_wo_walk_cm + g_wo_walk_k x the frame's move (a bigger drop
+// still walks off as before) and he stays grounded on one (snapped down at most FallMax per KH frame, as the swing guard).
+// Test 2 (user: "still happening sometimes when running"): with a flat 15 cm reach the 15 walking dips (floor -3..9 cm)
+// were held, but 5 while running walked off with the floor 15.5 / 16.5 / 37.4 / 39.9 / 65.6 cm under the feet (normals
+// 0.92-0.99: gentle ground, the body propped above the centre ray's floor), each a 8-19 KH frame Fall + Land.
+// SAVAGEWIND_SORA_KH2_WOFLOOR=1 / live "set kh2wofloor 1" (default off), live "set wowalkcm <cm>", "set wowalkk <x100>".
+// Needs woguard >= 1.
 static int g_wo_walk = 0;
-static float g_wo_walk_cm = 15.0f;
+static float g_wo_walk_cm = 50.0f, g_wo_walk_k = 2.4f;
 // (ledgeslope) the ledge hold below first asks walkoff_floor: floor within g_wo_floor_cm under the feet = a steep slope,
 // not an edge -> no hold; the walk-off guard keeps him grounded instead (snap down at most FallMax per KH frame) and the
 // swing's root move goes on. User report (epictest log): on a ~44 deg mountain slope a finisher (motion 161) following a
@@ -6580,6 +6584,7 @@ static void live_poll(const float p[3], uint64_t present) {
             else if (!strcmp(key, "woguard")) g_wo_guard = v;
             else if (!strcmp(key, "kh2wofloor")) g_wo_walk = v != 0, LOG("[sora] kh2-walkoff-floor: %s\n", g_wo_walk ? "on" : "off");
             else if (!strcmp(key, "wowalkcm")) g_wo_walk_cm = (float)v;
+            else if (!strcmp(key, "wowalkk")) g_wo_walk_k = v / 100.0f;
             else if (!strcmp(key, "ledgeslope")) g_ledge_slope = v != 0;  // (no ledge hold on a slope: floor in reach)
             else if (!strcmp(key, "airceil")) g_air_ceil = v != 0;  // (no ceiling stop -> Fall during an air swing / cast)
             else if (!strcmp(key, "hjanim")) g_hjanim = v != 0;  // (base Sora's High Jump plays KH2's motion 201)
@@ -8321,7 +8326,7 @@ static void sora_mod_frame_body(void) {
         g_ledge_slope = env_f("SAVAGEWIND_SORA_LEDGE_SLOPE", (float)g_ledge_slope) != 0;
         if (g_ledge_slope) LOG("[sora] ledgeslope on: no ledge hold where the floor is in reach (a slope)\n");
         g_wo_walk = env_f("SAVAGEWIND_SORA_KH2_WOFLOOR", (float)g_wo_walk) != 0;  // (kh2-walkoff-floor)
-        if (g_wo_walk) LOG("[sora] kh2-walkoff-floor on: a drop with a floor within %.0f cm is no walk-off\n", g_wo_walk_cm);
+        if (g_wo_walk) LOG("[sora] kh2-walkoff-floor on: a drop with a floor within %.0f cm + %.1f x the move is no walk-off\n", g_wo_walk_cm, g_wo_walk_k);
         g_air_ceil = env_f("SAVAGEWIND_SORA_AIR_CEIL", (float)g_air_ceil) != 0;
         if (g_air_ceil) LOG("[sora] airceil on: no ceiling stop while an air swing / cast plays\n");
         g_hjanim = env_f("SAVAGEWIND_SORA_HJ_ANIM", (float)g_hjanim) != 0;
@@ -9560,7 +9565,8 @@ static void sora_mod_frame_body(void) {
         float e[2], fy;
         bool guard = g_wo_guard >= 2 || (g_wo_guard == 1 && (S.special == SP_ATTACK || nearest_enemy(p, e)));
         bool walk = !guard && g_wo_walk && g_wo_guard >= 1;  // (kh2-walkoff-floor: the short floor check on every other drop)
-        if ((guard || walk) && walkoff_floor_in(p, guard ? g_wo_floor_cm : g_wo_walk_cm, &fy)) {  // (s60b: a floor within g_wo_floor_cm - no walk-off, stays grounded)
+        float reach = guard ? g_wo_floor_cm : g_wo_walk_cm + g_wo_walk_k * shove;  // (shove: the frame's move, cm)
+        if ((guard || walk) && walkoff_floor_in(p, reach, &fy)) {  // (s60b: a floor within g_wo_floor_cm - no walk-off, stays grounded)
             static uint64_t logged;
             float below = (p[1] - fy) * 100 / g_k;
             if (present - logged > 30)
@@ -9583,6 +9589,7 @@ static void sora_mod_frame_body(void) {
             S.special = SP_NONE;
             fall_motion(16);
             LOG("[sora] walk-off (%s) at %.3f %.3f %.3f\n", st == LINK_AIR ? "air state" : "dropping", p[0], p[1], p[2]);
+            if (walk) LOG("[sora] kh2-walkoff-floor: no floor within %.1f cm (move %.1f cm)\n", reach, shove);
         }
     } else S.air_frames = 0;
 
